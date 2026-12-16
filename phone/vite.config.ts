@@ -20,6 +20,7 @@ const shimmed = new Map([
 	["components/plugin-icon.tsx", "src/shims/plugin-icon.tsx"],
 	["components/setup-dialog.tsx", "src/shims/setup-dialog.tsx"],
 	["components/dictation-engines.ts", "src/shims/dictation-engines.ts"],
+	["components/stats-bar.tsx", "src/shims/stats-bar.tsx"],
 ].map(([from, to]) => [path.join(repo, from!), path.join(here, to!)]));
 
 const WORKLET_FILE = "worklets/pcm-capture.js";

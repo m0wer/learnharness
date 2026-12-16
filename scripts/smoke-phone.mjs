@@ -234,7 +234,7 @@ const shot = async (name) => {
 const bodyText = () => page.evaluate(() => document.body.innerText);
 const waitText = (text, timeout = 20_000) => page.waitForFunction((needle) => document.body.innerText.includes(needle), { timeout }, text);
 const waitGone = (text, timeout = 20_000) => page.waitForFunction((needle) => !document.body.innerText.includes(needle), { timeout }, text);
-const waitOnline = () => page.waitForFunction(() => /(^|\n)\s*Online\s*($|\n)/.test(document.body.innerText), { timeout: 40_000 });
+const waitOnline = () => page.waitForFunction(() => !!document.querySelector('[aria-label="Online"]'), { timeout: 40_000 });
 
 let tutorChatId;
 const send = async (text) => {
@@ -532,18 +532,121 @@ try {
 		pass("11 dictation: 6 s recorded, transcript in composer", `${(upload.wavBytes / 32_000).toFixed(1)} s of audio, ${total} ms from start to text`);
 	}
 
+	// Scenario 11b: phone layout at two screen sizes.
+	{
+		const phoneLayout = () => page.evaluate(() => {
+			const vw = innerWidth, vh = innerHeight;
+			const visible = (element) => { const box = element.getBoundingClientRect(); return box.width > 0 && box.height > 0; };
+			const inside = (box) => box.left >= -0.5 && box.top >= -0.5 && box.right <= vw + 0.5 && box.bottom <= vh + 0.5;
+			const problems = [];
+			const check = (name, element) => {
+				const box = element.getBoundingClientRect();
+				if (box.height < 43.5 || box.width < 43.5) problems.push(`${name} is ${Math.round(box.width)}x${Math.round(box.height)}`);
+				if (!inside(box)) problems.push(`${name} is outside the screen`);
+			};
+			const row = [...document.querySelectorAll('[data-testid="phone-row"] button')].filter(visible);
+			row.forEach((button) => check(button.getAttribute("data-testid") || button.getAttribute("aria-label") || "row button", button));
+			check("attach slot", document.querySelector("#lh-phone-attach-slot"));
+			const dock = document.querySelector('[data-testid="question-dock"]');
+			if (dock) {
+				dock.querySelectorAll('[data-question-options] button, [data-question-options] [role=radio]').forEach((option, index) => check(`dock option ${index}`, option));
+				const submit = dock.querySelector('form button[type="submit"]');
+				if (submit) {
+					check("dock submit", submit);
+					const form = submit.closest("form").getBoundingClientRect();
+					if (submit.getBoundingClientRect().width < form.width - 24) problems.push("dock submit is not full width");
+				}
+				if (dock.getBoundingClientRect().height > vh * 0.6 + 1) problems.push(`dock is ${Math.round(dock.getBoundingClientRect().height)} px of ${vh}`);
+			}
+			const scroller = document.scrollingElement;
+			return { problems, scrollHeight: scroller.scrollHeight, scrollWidth: scroller.scrollWidth, vh, vw, rowCount: row.length };
+		});
+		for (const [width, height] of [[390, 844], [360, 740]]) {
+			await page.setViewport({ width, height, isMobile: true, hasTouch: true });
+			await delay(400);
+			const tag = `${width}x${height}`;
+			await waitFor("tutor chat idle", async () => (await tutorRecord()).turnInFlight === false, 30_000);
+			await page.waitForSelector('[data-testid="phone-send"]:not([hidden])', { timeout: 10_000 });
+			const idle = await phoneLayout();
+			assert.deepEqual(idle.problems, [], `${tag} idle: ${JSON.stringify(idle)}`);
+			assert.ok(idle.scrollHeight <= idle.vh && idle.scrollWidth <= idle.vw, `${tag} page scrolls: ${JSON.stringify(idle)}`);
+			await shot(`layout-${tag}`);
+
+			const longName = "claude-sonnet-4-5-20250929-extended-preview";
+			const truncated = await page.evaluate((name) => {
+				const label = document.querySelector('[data-testid="stats-model"] > span:first-child');
+				const original = label.firstChild.nodeValue;
+				label.firstChild.nodeValue = name;
+				const pill = label.parentElement.getBoundingClientRect();
+				const result = { pillHeight: pill.height, clipped: label.scrollWidth > label.clientWidth, whiteSpace: getComputedStyle(label).whiteSpace };
+				result.problems = [...document.querySelectorAll('[data-testid="phone-row"] button')].filter((button) => button.getBoundingClientRect().width > 0).filter((button) => { const box = button.getBoundingClientRect(); return box.height < 43.5 || box.width < 43.5 || box.right > innerWidth + 0.5; }).map((button) => button.getAttribute("data-testid") || button.getAttribute("aria-label"));
+				label.firstChild.nodeValue = original;
+				return result;
+			}, longName);
+			assert.ok(truncated.pillHeight <= 48 && truncated.clipped && truncated.whiteSpace === "nowrap", `${tag} long model name: ${JSON.stringify(truncated)}`);
+			assert.deepEqual(truncated.problems, [], `${tag} long model name squeezed the row: ${JSON.stringify(truncated)}`);
+
+			if (width === 390) {
+				const before = modelServer.requests.length;
+				const echoes = await echoCount();
+				await page.click('[data-testid="composer"] [contenteditable=true]');
+				assert.equal(await page.$eval('[data-testid="phone-send"]', (button) => button.disabled), true, "send must start disabled on an empty composer");
+				await page.keyboard.type("Layout send check");
+				await page.waitForFunction(() => !document.querySelector('[data-testid="phone-send"]').disabled, { timeout: 5000 });
+				assert.equal(await page.$eval('[data-testid="phone-send"]', (button) => button.getAttribute("aria-label")), "Send");
+				await page.click('[data-testid="phone-send"]');
+				await waitFor("model request from the send proxy", async () => modelServer.requests.slice(before).some((request) => request.prompt === "Layout send check"));
+				await waitFor("send proxy reply", async () => (await echoCount()) > echoes, 30_000);
+				assert.equal(await page.$eval('[data-testid="composer"] [contenteditable=true]', (element) => element.innerText.trim()), "", "composer must be empty after sending");
+			}
+
+			await send("QUIZME please");
+			await page.waitForSelector('[data-testid="question-dock"]', { visible: true, timeout: 30_000 });
+			await delay(700);
+			const dockLayout = await phoneLayout();
+			assert.deepEqual(dockLayout.problems, [], `${tag} dock: ${JSON.stringify(dockLayout)}`);
+			assert.ok(dockLayout.scrollHeight <= dockLayout.vh, `${tag} page scrolls with the dock: ${JSON.stringify(dockLayout)}`);
+			await shot(`layout-dock-${tag}`);
+			await page.evaluate(() => [...document.querySelectorAll('[data-testid="question-dock"] [role=radio]')].find((element) => element.innerText.includes("Banana")).click());
+			await page.click('[data-testid="thinking-field"] textarea, [data-testid="thinking-field"] [contenteditable=true]');
+			await page.keyboard.type("Layout dock answer");
+			await waitFor("layout answer accepted", async () => {
+				await page.evaluate(() => [...document.querySelectorAll('[data-testid="question-dock"] button')].find((element) => /Submit answer/.test(element.innerText))?.click());
+				return (await page.$('[data-testid="question-dock"]')) === null;
+			}, 15_000);
+			await waitText("Quiz answer received.", 30_000);
+		}
+		await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+		await page.click('header button[aria-label="Menu"]');
+		await page.waitForSelector('[data-testid="phone-stats-summary"]', { visible: true });
+		assert.match(await page.$eval('[data-testid="phone-stats-summary"]', (element) => element.innerText), /\/ 128k/);
+		const items = await page.$$eval("header button, header [data-testid=phone-stats-summary]", (elements) => elements.filter((element) => element.getBoundingClientRect().width > 0).map((element) => Math.round(element.getBoundingClientRect().height)));
+		assert.ok(items.length >= 3 && items.every((height) => height >= 44), `menu items ${JSON.stringify(items)}`);
+		await page.click('header button[aria-label="Menu"]');
+		pass("11b layout: no page scroll, row 2 and dock controls at least 44 px and on screen, long model name truncated, send works through the proxy, summary in the menu", "390x844 and 360x740");
+	}
+
 	// Scenario 12: a setup error is fully readable and the second tap shows the notice.
 	{
 		const configured = await api("PUT", "/api/settings/dictation", { engine: "custom", language: "en", customBaseUrl: "", customModel: "" });
 		assert.equal(configured.status, 200, JSON.stringify(configured.json));
 		await page.click('[data-testid="dictation-toggle"]');
 		const failed = '[data-testid="dictation-toggle"][aria-label^="Dictation failed"]';
+		const errorBox = '[data-testid="phone-dictation-error"]';
 		await page.waitForSelector(failed, { visible: true, timeout: 20_000 });
+		await page.waitForSelector(errorBox, { visible: true, timeout: 5000 });
 		const label = await page.$eval(failed, (element) => element.getAttribute("aria-label").replace(/^Dictation failed: /, ""));
-		const metrics = await page.$eval(`${failed} > span`, (span) => ({ scrollWidth: span.scrollWidth, clientWidth: span.clientWidth, text: span.innerText, lineCount: Math.round(span.getBoundingClientRect().height / parseFloat(getComputedStyle(span).lineHeight)) }));
+		const metrics = await page.$eval(errorBox, (box) => {
+			const rect = box.getBoundingClientRect();
+			const row = document.querySelector('[data-testid="phone-row"]').getBoundingClientRect();
+			return { scrollWidth: box.scrollWidth, clientWidth: box.clientWidth, text: box.innerText, width: rect.width, bottom: rect.bottom, rowTop: row.top, rowHeight: row.height, rowWidth: row.width, lineCount: Math.round(rect.height / parseFloat(getComputedStyle(box).lineHeight)) };
+		});
 		assert.ok(label.length > 10, `setup error text ${label}`);
 		assert.equal(metrics.text, label);
 		assert.ok(metrics.scrollWidth <= metrics.clientWidth, `error clipped ${JSON.stringify(metrics)}`);
+		assert.ok(metrics.width >= metrics.rowWidth - 17, `error not full width ${JSON.stringify(metrics)}`);
+		assert.ok(metrics.bottom <= metrics.rowTop, `error not above the row ${JSON.stringify(metrics)}`);
+		assert.ok(metrics.rowHeight <= 48, `error squeezed the row ${JSON.stringify(metrics)}`);
 		await shot("dictation-error");
 		await page.click(failed);
 		await page.waitForSelector('[data-testid="settings-notice"]', { visible: true });

@@ -52,7 +52,7 @@ export default function PairedApp({ identity, store, onUnpaired }: { identity: P
 	const body = blocking ? STATUS_BODY[state.status] : null;
 
 	return (
-		<div className="lh-app-shell flex h-dvh flex-col">
+		<div className="lh-app-shell flex h-dvh flex-col overflow-hidden">
 			<TopBar label={STATUS_LABEL[state.status]} online={state.status === "online"} onUnpair={unpair} />
 			{body && <p className="p-4 text-sm text-muted-foreground" role="status">{body}</p>}
 			{!blocking && <div className="flex min-h-0 flex-1"><TutorScreen /></div>}
