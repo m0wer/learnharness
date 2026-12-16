@@ -80,6 +80,22 @@ describe("phone app build", () => {
 		assert.ok(!bundle.includes("Pick the model for each tier"));
 	});
 
+	it("ships the phone dictation shim and the settings notice", () => {
+		const bundle = walk("assets").filter((f) => f.endsWith(".js")).map(read).join("\n");
+		assert.ok(bundle.includes("Settings are on your computer. Open LearnHarness there to change this."));
+		assert.ok(bundle.includes("/api/stt/transcribe/") && bundle.includes("Transcription timed out."));
+		assert.ok(bundle.includes("Set up the transcription server"));
+	});
+
+	it("serves the capture worklet from the base and precaches it", () => {
+		assert.equal(read("worklets/pcm-capture.js"), readFileSync(path.join(repo, "public/worklets/pcm-capture.js"), "utf8"));
+		const bundle = walk("assets").filter((f) => f.endsWith(".js")).map(read).join("\n");
+		assert.ok(bundle.includes(`${BASE}worklets/pcm-capture.js`));
+		assert.ok(!bundle.includes('"/worklets/pcm-capture.js"'));
+		const precache = JSON.parse(/const PRECACHE = (\[.*\]);/.exec(read("sw.js"))![1]!) as string[];
+		assert.ok(precache.includes("worklets/pcm-capture.js"));
+	});
+
 	it("precaches existing files only, with a build-hash cache name", () => {
 		const sw = read("sw.js");
 		assert.doesNotMatch(sw, /__BUILD_ID__|__PRECACHE__/);
