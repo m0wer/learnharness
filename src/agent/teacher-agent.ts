@@ -18,6 +18,9 @@ import { APP_IDENTITY, piEngineFor, type PiEngine } from "./models.ts";
 import { effectivePromptSegments, SAVED_SESSION_EVIDENCE_SEGMENT } from "./prompt-segments.ts";
 import {
 	askUserQuestionTool,
+	probeExplainTool,
+	probeQuizTool,
+	quizMechanics,
 	createProberTools,
 	createTeacherTools,
 	type ProbeDoneContext,
@@ -65,9 +68,7 @@ import { PluginQuestionLedger, type NativePluginQuestionContribution } from "./p
  * without ever leaking into the model's prompt.
  */
 
-/** Which agent's prompt directory to compose. Practice (2026-10-04)
- *  composes ONLY its own directory — see prompt-segments.ts. */
-export type AgentKind = "prober" | "teacher" | "practice";
+export type AgentKind = import("../core/prompt-segments.ts").PromptAgent;
 
 /** Reserve conversation builtins even when role/mechanics/settings gates hide them.
  * New builtin names must join this catalog; actual turn tools are reserved too. */
@@ -99,6 +100,7 @@ const composedInstructions: Record<AgentKind, string> = {
 	prober: composeInstructions("prober"),
 	teacher: composeInstructions("teacher"),
 	practice: composeInstructions("practice"),
+	tutor: composeInstructions("tutor"),
 };
 
 // Money channel (wave 4): the chat-handler passes a per-turn collector;
@@ -196,7 +198,7 @@ function makeQuestionStopper(kind: AgentKind) {
 		const probeDoneCalled = new Set<string>();
 		for (const c of context.message.content) {
 			if (c.type !== "toolCall" || c.name === undefined || c.id === undefined) continue;
-			if ((QUESTION_TOOLS as readonly string[]).includes(c.name) || (kind === "practice" && c.name === PRACTICE_PROBLEM_TOOL)) {
+			if ((QUESTION_TOOLS as readonly string[]).includes(c.name) || ((kind === "practice" || kind === "tutor") && c.name === PRACTICE_PROBLEM_TOOL)) {
 				questionCalled.add(c.id);
 			} else if (kind === "prober" && c.name === "probe_done") {
 				probeDoneCalled.add(c.id);
@@ -313,11 +315,7 @@ function guardEmptyLengthStream(streamFn: StreamFunction): StreamFunction {
 
 function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: AgentTool<any, any>[], nodeExists?: (nodeId: string) => boolean,
 	practice?: { gate: PracticeGate; graphNodes: PracticeToolContext["graphNodes"] }) {
-	// Practice never reaches the role fallback (the handler ALWAYS injects
-	// the session's conversation engine — practice rides the same
-	// conversation-spec resolution as teaching); the cast keeps AgentKind
-	// ("practice" is not a ModelRole) honest about that.
-	const engine = opts.engine ?? piEngineFor(kind as "prober" | "teacher");
+	const engine = opts.engine ?? piEngineFor(kind === "prober" ? "prober" : "teacher");
 	const stopper = makeQuestionStopper(kind);
 	const narrationGuard = narrationGuardApplies(kind, engine.model, opts.tools !== undefined);
 	const narrationHooks = narrationGuard ? makeNarrationGuard() : undefined;
@@ -338,7 +336,7 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 		? composeInstructions(kind, opts.promptSwitches, !!memory)
 		: composedInstructions[kind]!;
 	const builtinPrompt = narrationGuard ? `${composedPrompt}\n\n---\n\n${SEND_TO_USER_DELIVERY_RULE}` : composedPrompt;
-	const contributions = opts.tools === undefined && opts.chatId && opts.pluginContributions
+	const contributions = kind !== "tutor" && opts.tools === undefined && opts.chatId && opts.pluginContributions
 		? opts.pluginContributions({ chatId: opts.chatId, agent: kind }, [...CONVERSATION_TOOL_NAMES, ...builtinTools.map(tool => tool.name)])
 		: undefined;
 	const questionLedger = contributions?.questionTypes?.length && opts.chatId
@@ -531,6 +529,27 @@ export function createPracticeAgent(ctx: PracticeToolContext, opts: AgentBuildOp
 	if (opts.tools !== undefined) return baseAgentOptions("practice", opts, Object.values(opts.tools));
 	const gate = createPracticeGate(ctx);
 	return baseAgentOptions("practice", opts, Object.values(practiceTools(ctx, gate)), undefined, { gate, graphNodes: ctx.graphNodes });
+}
+
+export function createTutorAgent(ctx: PracticeToolContext, opts: AgentBuildOptions = {}) {
+	const gate = createPracticeGate(ctx);
+	const tools = practiceTools(ctx, gate);
+	const check = quizMechanics(opts.toolToggles) === "free" ? probeExplainTool : probeQuizTool;
+	const questions = healToolRecord({ [check.name]: check, ask_user_question: askUserQuestionTool });
+	let pending = false;
+	for (const tool of [...Object.values(questions), tools.problem!]) {
+		tools[tool.name] = {
+			...tool,
+			executionMode: "sequential",
+			execute: async (...args) => {
+				if (gate.problemActive || pending) return invalidInputResult(tool.name, ["Wait for the current exercise to finish."]);
+				const result = await tool.execute(...args);
+				if (!result.isError) pending = true;
+				return result;
+			},
+		};
+	}
+	return baseAgentOptions("tutor", opts, Object.values(tools));
 }
 
 export type ProberAgent = ReturnType<typeof createProberAgent>;

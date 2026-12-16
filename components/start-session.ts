@@ -3,7 +3,7 @@ import { ClipboardImageDraft } from "./clipboard-images";
 
 interface SessionCreation {
 	title: string;
-	kind?: "practice";
+	kind?: "practice" | "tutor";
 	graphContext?: { propositions: readonly { id: string; name: string; statement: string }[] };
 }
 

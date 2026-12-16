@@ -48,7 +48,7 @@ async function* savedEvidence(
 		const kind = record.kind === undefined ? "teach" : record.kind;
 		const createdAt = asIso(record.createdAt);
 		const updatedAt = asIso(record.updatedAt);
-		if ((kind !== "teach" && kind !== "practice") || !createdAt || !updatedAt) { yield null; continue; }
+		if ((kind !== "teach" && kind !== "practice" && kind !== "tutor") || !createdAt || !updatedAt) { yield null; continue; }
 		const evidence = projectSessionEvidence(record);
 		yield evidence && { id: record.id, title: record.title, kind, createdAt, updatedAt, ...evidence };
 	}

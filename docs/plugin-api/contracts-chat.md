@@ -97,11 +97,11 @@ reasoningTokens: number | undefined;
 Supporting declaration used by a public type. This is not an additional runtime API or SDK helper.
 
 Session kind: teach is the default when a saved record omits kind.
-Practice uses the adaptive-practice agent without teaching extraction or
-graph writes. Reading an absent kind does not require a record migration.
+Practice and the continuous Tutor skip graph extraction. Tutor records
+use version 1000001. Existing teaching and practice records need no migration.
 
 ```ts
-export type ChatKind = "teach" | "practice";
+export type ChatKind = "teach" | "practice" | "tutor";
 ```
 
 ## ChatListItem

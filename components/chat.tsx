@@ -294,7 +294,7 @@ export function Chat({
 	/** Memory-only settlement notice supplied on reopening. */
 	initialError?: string;
 	/** Practice has no probe→teach arc and shows a Practice tag in the header. */
-	kind?: "teach" | "practice";
+	kind?: "teach" | "practice" | "tutor";
 	initialPrompt?: string;
 	/** A teacher turn is running server-side but attached to no client
 	 * (navigated away mid-turn, returned while in flight). */
@@ -970,6 +970,11 @@ export function Chat({
 				const missingImages = !imageDraft && !!entry?.imageCount;
 				const prompt = entry && (imageDraft || missingImages) ? entry.text : initialPrompt || entry?.text || "";
 				if (!initialPromptOwed(initialMessages, prompt, missingImages || !!imageDraft?.images.length)) {
+					if (kind === "tutor" && entry && !entry.attempted) {
+						applyText(entry.text);
+						if (imageDraft) setComposerImageDraft(imageDraft);
+						if (missingImages) setOpeningError(OPENING_IMAGES_LOST);
+					}
 					if (initialMessages.some(m => m.role === "user" || m.role === "assistant")) clearOpeningPrompt(chatId);
 					return;
 				}
@@ -987,7 +992,7 @@ export function Chat({
 				deliverOpeningPrompt(prompt, { imageDraft, captureImages: openingImages ? () => openingImages : undefined });
 			},
 		);
-	}, [chatId, initialPrompt, initialMessages, initiallyInFlight, surfaceTarget, deliverOpeningPrompt, applyText, composerClipboard]);
+	}, [chatId, kind, initialPrompt, initialMessages, initiallyInFlight, surfaceTarget, deliverOpeningPrompt, applyText, composerClipboard]);
 
 	useEffect(() => {
 		if (!hasConfirmedConversation) return;
@@ -2117,7 +2122,8 @@ export function Chat({
 
 	const transcriptTail: TranscriptEntry[] = [];
 	if (messages.length === 0 && !busy) transcriptTail.push({ key: "empty", kind: "block", node: <ConversationEmptyState
-		title="New session" description="The teacher will open by probing what you already know." /> });
+		title={kind === "tutor" ? "Tutor" : "New session"}
+		description={kind === "tutor" ? "Bring an idea, a question, or a problem." : "The teacher will open by probing what you already know."} /> });
 	// These cues use the spacing of reasoning but may disappear without
 	// leaving a row, so neither can commit a rule.
 	if (compacting) transcriptTail.push({ key: "compacting", kind: "work", provisional: true, node: <TranscriptWorkingNote label="Compacting context" /> });
@@ -2276,7 +2282,7 @@ export function Chat({
 					    with uncovered vs the chunk threshold, pulses while a run is in
 					    flight, vanishes when the graph is off. Click → the exact
 					    numbers. Practice never extracts, so it has no coverage ring. */}
-					{kind !== "practice" && <CoverageRing chatId={chatId} refreshKey={coverageTick} />}
+					{kind === "teach" && <CoverageRing chatId={chatId} refreshKey={coverageTick} />}
 					{kind === "practice" && (
 						<span
 							data-testid="phase-chip"
@@ -2411,7 +2417,7 @@ export function Chat({
 							// applies.
 							nextProblem={nextReady}
 							onNext={sendNext}
-							placeholder={nextReady ? "Ask anything, or press Enter for the next one." : undefined}
+							placeholder={kind === "tutor" ? "What’s on your mind?" : nextReady ? "Ask anything, or press Enter for the next one." : undefined}
 						/>
 					}
 					onSubmitAnswer={(output) => {

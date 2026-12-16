@@ -436,10 +436,15 @@ export function buildCompactionPrompt(input: {
 	/** The plan tree rendered (planTreeToText) or null. */
 	planTreeText: string | null;
 	/** The session kind (wording: tutor vs practice agent). */
-	kind: "teach" | "practice" | "probe";
+	kind: "teach" | "practice" | "probe" | "tutor";
 }): string {
-	const planSection =
-		input.planTreeText ?? "No plan tree exists in this session (nothing was persisted).";
+	const planSection = input.kind === "tutor"
+		? `## Ideas and open threads
+Preserve the learner's own claims, proposed connections, counterexamples and revisions. Distinguish their words from tutor or source suggestions. Identify what they endorsed, questioned, rejected or left undecided. Keep unfinished threads and any agreed next experiments easy to resume. Never turn speculation into fact.`
+		: `## The plan dependency tree
+Reproduce the session's current plan tree verbatim from the structure below — do not drop nodes, edges, or statuses.
+
+${input.planTreeText ?? "No plan tree exists in this session (nothing was persisted)."}`;
 	return `You are compacting the earlier part of a tutoring session — writing the summary your future self will read INSTEAD of that transcript. Everything before the cut is replaced by what you write; everything after stays verbatim. The learner's transcript below labels the learner as [LEARNER], the tutoring agent as [TUTOR], tool traffic as [RESULT …]/[SYSTEM NOTE].
 
 Write the summary with EXACTLY these sections, in this order:
@@ -449,9 +454,6 @@ The most detailed picture you can give of what this learner knows and how that E
 
 ## The teaching arc
 How the session progressed: what was covered and in what order, which explanations landed and which didn't, how the learner responded, where the momentum went. Include probe-phase findings if present.
-
-## The plan dependency tree
-Reproduce the session's current plan tree verbatim from the structure below — do not drop nodes, edges, or statuses.
 
 ${planSection}
 
