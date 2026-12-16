@@ -1,10 +1,11 @@
 export const PROTOCOL = "lh-remote/1";
-export const API_COMPAT = 1;
+export const API_COMPAT = 2;
 export const MAX_RECORD_BYTES = 48 * 1024;
 export const MAX_DEVICE_RECORD_BYTES = 40 * 1024;
 export const MAX_DEVICE_FRAME_BYTES = 64 * 1024;
 export const MAX_HOST_FRAME_BYTES = 96 * 1024;
 export const MAX_REQUEST_BODY_BYTES = 28 * 1024;
+export const MAX_STREAMED_REQUEST_BYTES = 20 * 1024 * 1024;
 export const MAX_DATA_CHUNK_BYTES = 32 * 1024;
 export const MAX_RECORDS_PER_DIRECTION = 2 ** 32;
 export const MAX_SESSION_AGE_MS = 12 * 60 * 60 * 1000;
@@ -581,11 +582,12 @@ export type ReqMessage = {
 	path: string;
 	headers?: Record<string, string>;
 	body?: string;
+	stream?: true;
 };
 export type CancelMessage = { type: "cancel"; id: number };
 export type NameMessage = { type: "name"; name: string };
 export type PingMessage = { type: "ping" };
-export type DeviceMessage = ReqMessage | CancelMessage | NameMessage | PingMessage;
+export type DeviceMessage = ReqMessage | CancelMessage | NameMessage | PingMessage | DataMessage | EndMessage;
 
 export type ResMessage = { type: "res"; id: number; status: number; headers: Record<string, string> };
 export type DataMessage = { type: "data"; id: number; d: string };
@@ -596,10 +598,15 @@ export type HostMessage = ResMessage | DataMessage | EndMessage | PongMessage | 
 
 export type AppMessage = DeviceMessage | HostMessage;
 
-const REQUEST_HEADERS = new Set(["content-type", "accept", "last-event-id"]);
+const MAX_REQUEST_HEADER_VALUE = 256;
+const REQUEST_HEADER_LIMITS = new Map([
+	["content-type", MAX_REQUEST_HEADER_VALUE],
+	["accept", MAX_REQUEST_HEADER_VALUE],
+	["last-event-id", MAX_REQUEST_HEADER_VALUE],
+	["x-dictation-config", 8192],
+]);
 const METHODS = new Set(["GET", "POST", "PUT", "DELETE"]);
 const MAX_PATH_LENGTH = 1024;
-const MAX_REQUEST_HEADER_VALUE = 256;
 const MAX_RESPONSE_HEADERS = 32;
 const MAX_RESPONSE_HEADER_VALUE = 1024;
 const MAX_NAME_LENGTH = 64;
@@ -613,7 +620,7 @@ function requestId(value: unknown): number {
 	return value;
 }
 
-function headerMap(value: unknown, allowed: ((name: string) => boolean) | null, maxCount: number, maxValue: number): Record<string, string> {
+function headerMap(value: unknown, allowed: ((name: string) => boolean) | null, maxCount: number, maxValue: number | ((name: string) => number)): Record<string, string> {
 	if (!isRecord(value)) fail("bad_message", "invalid headers");
 	const names = Object.keys(value);
 	if (names.length > maxCount) fail("bad_message", "too many headers");
@@ -621,7 +628,7 @@ function headerMap(value: unknown, allowed: ((name: string) => boolean) | null, 
 	for (const name of names) {
 		const headerValue = value[name];
 		if (!/^[a-z0-9-]{1,64}$/.test(name) || (allowed && !allowed(name))) fail("bad_message", "invalid header name");
-		if (typeof headerValue !== "string" || headerValue.length > maxValue || CONTROL_CHARS.test(headerValue)) {
+		if (typeof headerValue !== "string" || headerValue.length > (typeof maxValue === "number" ? maxValue : maxValue(name)) || CONTROL_CHARS.test(headerValue)) {
 			fail("bad_message", "invalid header value");
 		}
 		out[name] = headerValue;
@@ -640,7 +647,7 @@ export function parseAppMessage(value: unknown, sender: Role): AppMessage {
 	const type = value.type;
 	if (sender === "device") {
 		if (type === "req") {
-			if (!hasKeysWithin(value, ["type", "id", "method", "path"], ["headers", "body"])) fail("bad_message", "malformed req");
+			if (!hasKeysWithin(value, ["type", "id", "method", "path"], ["headers", "body", "stream"])) fail("bad_message", "malformed req");
 			if (typeof value.method !== "string" || !METHODS.has(value.method)) fail("bad_message", "invalid method");
 			const path = value.path;
 			if (typeof path !== "string" || path.length > MAX_PATH_LENGTH || !path.startsWith("/") || path.startsWith("//") || /[\s\u0000-\u001f\u007f]/.test(path)) {
@@ -648,9 +655,20 @@ export function parseAppMessage(value: unknown, sender: Role): AppMessage {
 			}
 			const message: ReqMessage = { type: "req", id: requestId(value.id), method: value.method as ReqMessage["method"], path };
 			if (value.headers !== undefined) {
-				message.headers = headerMap(value.headers, (name) => REQUEST_HEADERS.has(name), REQUEST_HEADERS.size, MAX_REQUEST_HEADER_VALUE);
+				message.headers = headerMap(
+					value.headers,
+					(name) => REQUEST_HEADER_LIMITS.has(name),
+					REQUEST_HEADER_LIMITS.size,
+					(name) => REQUEST_HEADER_LIMITS.get(name) ?? 0,
+				);
 			}
 			if (value.body !== undefined) message.body = boundedB64u(value.body, MAX_REQUEST_BODY_BYTES);
+			if (value.stream !== undefined) {
+				if (value.stream !== true || message.body !== undefined || (value.method !== "POST" && value.method !== "PUT")) {
+					fail("bad_message", "invalid stream request");
+				}
+				message.stream = true;
+			}
 			return message;
 		}
 		if (type === "cancel") {
@@ -666,6 +684,14 @@ export function parseAppMessage(value: unknown, sender: Role): AppMessage {
 		if (type === "ping") {
 			if (!hasExactKeys(value, ["type"])) fail("bad_message", "malformed ping");
 			return { type: "ping" };
+		}
+		if (type === "data") {
+			if (!hasExactKeys(value, ["type", "id", "d"])) fail("bad_message", "malformed data");
+			return { type: "data", id: requestId(value.id), d: boundedB64u(value.d, MAX_REQUEST_BODY_BYTES) };
+		}
+		if (type === "end") {
+			if (!hasExactKeys(value, ["type", "id"])) fail("bad_message", "malformed end");
+			return { type: "end", id: requestId(value.id) };
 		}
 		return fail("bad_message", "unknown device message");
 	}

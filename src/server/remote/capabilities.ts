@@ -14,6 +14,7 @@ export type ExecuteOptions = {
 	origin: string;
 	secret: string;
 	fetchImpl?: typeof fetch;
+	body?: ReadableStream<Uint8Array>;
 };
 
 export type RemoteExecutor = (request: ReqMessage, options: ExecuteOptions) => Promise<RemoteResponse>;

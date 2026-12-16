@@ -8,6 +8,8 @@ import {
 	DeviceHandshaker,
 	MAX_DATA_CHUNK_BYTES,
 	MAX_DEVICE_FRAME_BYTES,
+	MAX_REQUEST_BODY_BYTES,
+	MAX_STREAMED_REQUEST_BYTES,
 	createEnroll,
 	decodeB64u,
 	decodePairing,
@@ -229,6 +231,18 @@ function expectedStream(): Uint8Array {
 	return out;
 }
 
+async function readBody(body: ReadableStream<Uint8Array> | undefined): Promise<Uint8Array> {
+	if (!body) throw new Error("no body");
+	const reader = body.getReader();
+	const parts: Uint8Array[] = [];
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		parts.push(value);
+	}
+	return Buffer.concat(parts);
+}
+
 type Call = { request: import("../src/remote/protocol.ts").ReqMessage; options: ExecuteOptions; aborted: Promise<void> };
 
 const dirs: string[] = [];
@@ -250,6 +264,7 @@ async function fixture(options: { access?: Partial<RemoteAccessOptions>; relay?:
 	dirs.push(dir);
 	const file = path.join(dir, "remote-access.json");
 	const calls: Call[] = [];
+	const uploads: Promise<Uint8Array>[] = [];
 	const executor: RemoteExecutor = async (request, executeOptions) => {
 		const aborted = new Promise<void>((resolve) => executeOptions.signal.addEventListener("abort", () => resolve(), { once: true }));
 		calls.push({ request, options: executeOptions, aborted });
@@ -283,6 +298,37 @@ async function fixture(options: { access?: Partial<RemoteAccessOptions>; relay?:
 				}),
 			};
 		}
+		if (request.path === "/upload" || request.path === "/upload-late") {
+			if (request.path === "/upload-late") await sleep(100);
+			const read = readBody(executeOptions.body);
+			uploads.push(read);
+			const bytes = await read;
+			return { status: 200, contentType: "text/plain", body: new Response(String(bytes.length)).body };
+		}
+		if (request.path === "/upload-early") {
+			uploads.push(readBody(executeOptions.body));
+			uploads[uploads.length - 1]?.catch(() => {});
+			return { status: 200, contentType: "text/plain", body: new Response("early").body };
+		}
+		if (request.path === "/upload-held") {
+			uploads.push(readBody(executeOptions.body));
+			uploads[uploads.length - 1]?.catch(() => {});
+			return {
+				status: 200,
+				contentType: "text/plain",
+				body: new ReadableStream<Uint8Array>({
+					start(controller) {
+						executeOptions.signal.addEventListener("abort", () => {
+							try {
+								controller.error(new Error("aborted"));
+							} catch {
+								return;
+							}
+						});
+					},
+				}),
+			};
+		}
 		if (request.path === "/fail") throw new Error("boom with a secret detail");
 		if (request.path === "/empty") return { status: 204, contentType: null, body: null };
 		return { status: 404, contentType: "application/json", body: new Response("{}").body };
@@ -299,6 +345,7 @@ async function fixture(options: { access?: Partial<RemoteAccessOptions>; relay?:
 		dir,
 		file,
 		calls,
+		uploads,
 		store,
 		access,
 		phones,
@@ -746,6 +793,170 @@ describe("remote connector sessions", () => {
 			await phone.connect(fx.hostSpki);
 			await sleep(100);
 			assert.equal(fx.record().devices[0]?.lastSeenAt, first);
+		});
+	});
+});
+
+const streamReq = (id: number, path: string, method: "POST" | "PUT" = "POST"): AppMessage => ({ type: "req", id, method, path, stream: true });
+const dataMessage = (id: number, bytes: Uint8Array): AppMessage => ({ type: "data", id, d: encodeB64u(bytes) });
+const unlimited = { relay: { deviceMessagesPerMinute: 1_000_000, hostMessagesPerMinute: 1_000_000 } };
+
+describe("remote connector streamed request bodies", () => {
+	it("hands the executor exactly the uploaded bytes in order", async () => {
+		await withFixture({}, async (fx) => {
+			const session = await (await fx.pairedPhone()).connect(fx.hostSpki);
+			const parts = [chunkBytes(MAX_REQUEST_BODY_BYTES, 1), chunkBytes(5, 2), new Uint8Array(0), chunkBytes(MAX_REQUEST_BODY_BYTES, 3)];
+			await session.send(streamReq(1, "/upload", "PUT"));
+			for (const part of parts) await session.send(dataMessage(1, part));
+			await session.send({ type: "end", id: 1 });
+			const result = await session.collect(1);
+			const expected = Buffer.concat(parts);
+			assert.equal(new TextDecoder().decode(result.data), String(expected.length));
+			assert.deepEqual(await fx.uploads[0], expected);
+			assert.equal(fx.calls[0]?.request.stream, true);
+			assert.equal(fx.calls[0]?.request.method, "PUT");
+			assert.equal(fx.calls[0]?.request.body, undefined);
+		});
+	});
+
+	it("queues bytes that arrive before the executor starts reading", async () => {
+		await withFixture({}, async (fx) => {
+			const session = await (await fx.pairedPhone()).connect(fx.hostSpki);
+			await session.send(streamReq(1, "/upload-late"));
+			await session.send(dataMessage(1, chunkBytes(1000, 4)));
+			await session.send(dataMessage(1, chunkBytes(2000, 5)));
+			await session.send({ type: "end", id: 1 });
+			const result = await session.collect(1);
+			assert.equal(new TextDecoder().decode(result.data), "3000");
+			assert.deepEqual(await fx.uploads[0], Buffer.concat([chunkBytes(1000, 4), chunkBytes(2000, 5)]));
+		});
+	});
+
+	it("does not give a plain request a body stream", async () => {
+		await withFixture({}, async (fx) => {
+			const session = await (await fx.pairedPhone()).connect(fx.hostSpki);
+			await session.send(req(1, "/stream"));
+			await session.collect(1);
+			assert.equal(fx.calls[0]?.options.body, undefined);
+		});
+	});
+
+	it("cancels an unread body when the executor finishes and ignores later frames", async () => {
+		await withFixture({}, async (fx) => {
+			const session = await (await fx.pairedPhone()).connect(fx.hostSpki);
+			await session.send(streamReq(1, "/upload-early"));
+			await session.send(dataMessage(1, chunkBytes(100, 6)));
+			const result = await session.collect(1);
+			assert.equal(new TextDecoder().decode(result.data), "early");
+			assert.equal(result.end.error, undefined);
+			await assert.rejects(fx.uploads[0] as Promise<Uint8Array>);
+			await session.send(dataMessage(1, chunkBytes(100, 7)));
+			await session.send({ type: "end", id: 1 });
+			await session.send({ type: "ping" });
+			await session.inbox.next((message) => message.type === "pong");
+			assert.equal((await fx.access.status()).devices[0]?.online, true);
+		});
+	});
+
+	it("ignores data and end for unknown and non-streamed ids", async () => {
+		await withFixture({}, async (fx) => {
+			const session = await (await fx.pairedPhone()).connect(fx.hostSpki);
+			await session.send(dataMessage(99, chunkBytes(10, 1)));
+			await session.send({ type: "end", id: 99 });
+			await session.send(req(1, "/hang"));
+			await session.inbox.next((message) => message.type === "data" && message.id === 1);
+			await session.send(dataMessage(1, chunkBytes(10, 1)));
+			await session.send({ type: "end", id: 1 });
+			await session.send({ type: "ping" });
+			await session.inbox.next((message) => message.type === "pong");
+			await session.inbox.none((message) => message.type === "end", 150);
+			assert.equal((await fx.access.status()).devices[0]?.online, true);
+		});
+	});
+
+	it("closes the session on data after the stream's end", async () => {
+		await withFixture({}, async (fx) => {
+			const phone = await fx.pairedPhone();
+			const session = await phone.connect(fx.hostSpki);
+			await session.send(streamReq(1, "/upload-held"));
+			await session.send(dataMessage(1, chunkBytes(10, 1)));
+			await session.send({ type: "end", id: 1 });
+			await session.inbox.next((message) => message.type === "res" && message.id === 1);
+			await session.send(dataMessage(1, chunkBytes(10, 2)));
+			await until(async () => (await fx.access.status()).devices[0]?.online === false);
+			await fx.calls[0]?.aborted;
+		});
+	});
+
+	it("errors the body and aborts the request on cancel", async () => {
+		await withFixture({}, async (fx) => {
+			const session = await (await fx.pairedPhone()).connect(fx.hostSpki);
+			await session.send(streamReq(1, "/upload"));
+			await session.send(dataMessage(1, chunkBytes(100, 1)));
+			await until(() => fx.calls.length === 1);
+			await session.send({ type: "cancel", id: 1 });
+			await fx.calls[0]?.aborted;
+			await assert.rejects(fx.uploads[0] as Promise<Uint8Array>);
+			await session.send({ type: "ping" });
+			await session.inbox.next((message) => message.type === "pong");
+		});
+	});
+
+	it("errors the body when the session closes", async () => {
+		await withFixture({}, async (fx) => {
+			const phone = await fx.pairedPhone();
+			const session = await phone.connect(fx.hostSpki);
+			await session.send(streamReq(1, "/upload"));
+			await session.send(dataMessage(1, chunkBytes(100, 1)));
+			await until(() => fx.calls.length === 1);
+			phone.close();
+			await fx.calls[0]?.aborted;
+			await assert.rejects(fx.uploads[0] as Promise<Uint8Array>);
+		});
+	});
+
+	it("answers 413 when an upload passes the cap before any response", async () => {
+		await withFixture(unlimited, async (fx) => {
+			const phone = await fx.pairedPhone();
+			const session = await phone.connect(fx.hostSpki);
+			await session.send(streamReq(1, "/upload"));
+			const chunk = new Uint8Array(MAX_REQUEST_BODY_BYTES);
+			const chunks = Math.floor(MAX_STREAMED_REQUEST_BYTES / chunk.length);
+			const tail = MAX_STREAMED_REQUEST_BYTES - chunks * chunk.length;
+			for (let index = 0; index < chunks; index++) {
+				await session.send(dataMessage(1, chunk));
+				if (index % 20 === 0) await sleep(2);
+			}
+			await session.send(dataMessage(1, new Uint8Array(tail)));
+			await session.inbox.none((message) => message.type === "res", 100);
+			await session.send(dataMessage(1, new Uint8Array(1)));
+			const result = await session.collect(1);
+			assert.equal(result.res.status, 413);
+			assert.deepEqual(JSON.parse(new TextDecoder().decode(result.data)), { error: "Request body is too large." });
+			assert.equal(result.end.error, undefined);
+			await fx.calls[0]?.aborted;
+			await assert.rejects(fx.uploads[0] as Promise<Uint8Array>);
+			await session.send(dataMessage(1, new Uint8Array(1)));
+			await session.send({ type: "ping" });
+			await session.inbox.next((message) => message.type === "pong");
+		});
+	});
+
+	it("ends with an error when an upload passes the cap after a response", async () => {
+		await withFixture(unlimited, async (fx) => {
+			const session = await (await fx.pairedPhone()).connect(fx.hostSpki);
+			await session.send(streamReq(1, "/upload-held"));
+			await session.inbox.next((message) => message.type === "res" && message.id === 1);
+			const chunk = new Uint8Array(MAX_REQUEST_BODY_BYTES);
+			const total = Math.ceil((MAX_STREAMED_REQUEST_BYTES + 1) / chunk.length);
+			for (let index = 0; index < total; index++) {
+				await session.send(dataMessage(1, chunk));
+				if (index % 20 === 0) await sleep(2);
+			}
+			const end = (await session.inbox.next((message) => message.type === "end" && message.id === 1)) as Extract<AppMessage, { type: "end" }>;
+			assert.equal(end.error, "Request body is too large.");
+			await fx.calls[0]?.aborted;
+			await assert.rejects(fx.uploads[0] as Promise<Uint8Array>);
 		});
 	});
 });

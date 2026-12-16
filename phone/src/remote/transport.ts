@@ -1,9 +1,9 @@
-import { utf8Encode } from "../../../src/remote/protocol.ts";
+import { MAX_REQUEST_BODY_BYTES, utf8Encode } from "../../../src/remote/protocol.ts";
 import type { PhoneConnection } from "./connection.ts";
 
 type Requester = Pick<PhoneConnection, "request">;
 
-const FORWARDED_HEADERS = ["content-type", "accept", "last-event-id"];
+const FORWARDED_HEADERS = ["content-type", "accept", "last-event-id", "x-dictation-config"];
 const METHODS = new Set(["GET", "POST", "PUT", "DELETE"]);
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 const DEFAULT_RETRY_MS = 3000;
@@ -74,12 +74,48 @@ class SseParser {
 	}
 }
 
-async function bodyBytes(body: unknown): Promise<Uint8Array> {
+type RequestBody = Uint8Array | ReadableStream<Uint8Array>;
+
+async function bodyBytes(body: unknown): Promise<RequestBody> {
 	if (typeof body === "string") return utf8Encode(body);
 	if (body instanceof ArrayBuffer) return new Uint8Array(body);
 	if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
-	if (typeof Blob !== "undefined" && body instanceof Blob) return new Uint8Array(await body.arrayBuffer());
+	if (typeof Blob !== "undefined" && body instanceof Blob) {
+		return body.size > MAX_REQUEST_BODY_BYTES ? (body.stream() as ReadableStream<Uint8Array>) : new Uint8Array(await body.arrayBuffer());
+	}
+	if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream) return body as ReadableStream<Uint8Array>;
 	throw new TypeError("Unsupported request body");
+}
+
+async function requestBody(stream: ReadableStream<Uint8Array>): Promise<RequestBody> {
+	const reader = stream.getReader();
+	const head: Uint8Array[] = [];
+	let size = 0;
+	while (size <= MAX_REQUEST_BODY_BYTES) {
+		const { done, value } = await reader.read();
+		if (done) {
+			const joined = new Uint8Array(size);
+			let offset = 0;
+			for (const part of head) {
+				joined.set(part, offset);
+				offset += part.length;
+			}
+			return joined;
+		}
+		head.push(value);
+		size += value.length;
+	}
+	return new ReadableStream<Uint8Array>({
+		start(controller) {
+			for (const part of head) controller.enqueue(part);
+		},
+		async pull(controller) {
+			const { done, value } = await reader.read();
+			if (done) controller.close();
+			else controller.enqueue(value);
+		},
+		cancel: (reason) => reader.cancel(reason),
+	});
 }
 
 function resolveUrl(input: unknown, base: string): URL | null {
@@ -110,9 +146,9 @@ function createApiFetch(connection: Requester, original: typeof fetch, target: t
 			const value = source.get(name);
 			if (value !== null) headers[name] = value;
 		}
-		let body: Uint8Array | undefined;
+		let body: RequestBody | undefined;
 		if (init?.body !== undefined && init.body !== null) body = await bodyBytes(init.body);
-		else if (request?.body) body = new Uint8Array(await request.arrayBuffer());
+		else if (request?.body) body = await requestBody(request.body);
 		const signal = init?.signal ?? request?.signal ?? undefined;
 		const response = await connection.request(
 			{ method: method as "GET" | "POST" | "PUT" | "DELETE", path: url.pathname + url.search, headers, body },

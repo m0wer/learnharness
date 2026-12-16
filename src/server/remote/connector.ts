@@ -2,6 +2,7 @@ import WebSocket from "ws";
 import {
 	MAX_DATA_CHUNK_BYTES,
 	MAX_DEVICE_FRAME_BYTES,
+	MAX_STREAMED_REQUEST_BYTES,
 	ProtocolError,
 	acceptHandshake,
 	decodeB64u,
@@ -75,6 +76,8 @@ const REVOKE_NOTICE_TIMEOUT_MS = 1000;
 const CONNECT_TIMEOUT_MS = 10_000;
 const FILE_ACCESS_REQUIRED = "Restrict file access in Settings > Agent before turning on phone access.";
 const PAUSED_BODY = utf8Encode(JSON.stringify({ error: "Phone access is paused until file access is restricted on the computer." }));
+const OVERSIZED_BODY = "Request body is too large.";
+const OVERSIZED_REPLY = encodeB64u(utf8Encode(JSON.stringify({ error: OVERSIZED_BODY })));
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
 type Connection = {
@@ -93,8 +96,13 @@ type Session = {
 	active: boolean;
 	closed: boolean;
 	requests: Map<number, AbortController>;
+	uploads: Map<number, Upload>;
+	endedUploads: Set<number>;
+	responded: Set<number>;
 	timer: NodeJS.Timeout;
 };
+
+type Upload = { controller: ReadableStreamDefaultController<Uint8Array>; received: number };
 
 type Invite = { id: string; secret: Uint8Array; expiresAt: number };
 
@@ -524,6 +532,9 @@ export class RemoteAccess {
 			active: false,
 			closed: false,
 			requests: new Map(),
+			uploads: new Map(),
+			endedUploads: new Set(),
+			responded: new Set(),
 			timer: setTimeout(() => this.#closeSession(session), this.#handshakeMs),
 		};
 		session.timer.unref();
@@ -569,7 +580,65 @@ export class RemoteAccess {
 			const name = normalizeDeviceName(message.name);
 			if (name) void this.#store.renameDevice(session.deviceId, name).catch(() => {});
 		} else if (message.type === "ping") void this.#send(session, { type: "pong" }).catch(() => {});
+		else if (message.type === "data") this.#uploadData(session, message.id, message.d);
+		else if (message.type === "end") this.#uploadEnd(session, message.id);
 		else this.#closeSession(session);
+	}
+
+	#uploadData(session: Session, id: number, data: string): void {
+		const upload = session.uploads.get(id);
+		if (!upload) {
+			if (session.endedUploads.has(id)) this.#closeSession(session);
+			return;
+		}
+		const bytes = decodeB64u(data);
+		upload.received += bytes.length;
+		if (upload.received > MAX_STREAMED_REQUEST_BYTES) {
+			this.#rejectOversizedUpload(session, id);
+			return;
+		}
+		try {
+			upload.controller.enqueue(bytes);
+		} catch {
+			session.uploads.delete(id);
+		}
+	}
+
+	#uploadEnd(session: Session, id: number): void {
+		const upload = session.uploads.get(id);
+		if (!upload) return;
+		session.uploads.delete(id);
+		session.endedUploads.add(id);
+		try {
+			upload.controller.close();
+		} catch {
+			return;
+		}
+	}
+
+	#dropUpload(session: Session, id: number, reason: string): void {
+		const upload = session.uploads.get(id);
+		session.uploads.delete(id);
+		try {
+			upload?.controller.error(new Error(reason));
+		} catch {
+			return;
+		}
+	}
+
+	#rejectOversizedUpload(session: Session, id: number): void {
+		const controller = session.requests.get(id);
+		if (!controller) return;
+		const unanswered = !session.responded.has(id);
+		session.responded.add(id);
+		controller.abort();
+		const headers = { "content-type": "application/json" };
+		const send = unanswered
+			? this.#send(session, { type: "res", id, status: 413, headers })
+					.then(() => this.#send(session, { type: "data", id, d: OVERSIZED_REPLY }))
+					.then(() => this.#send(session, { type: "end", id }))
+			: this.#send(session, { type: "end", id, error: OVERSIZED_BODY });
+		void send.catch(() => {});
 	}
 
 	async #activate(session: Session): Promise<void> {
@@ -660,18 +729,33 @@ export class RemoteAccess {
 		}
 		const controller = new AbortController();
 		session.requests.set(request.id, controller);
-		void this.#serve(session, request, controller).catch(() => {});
+		const body = request.stream ? this.#openUpload(session, request.id, controller.signal) : undefined;
+		void this.#serve(session, request, controller, body).catch(() => {});
 	}
 
-	async #serve(session: Session, request: ReqMessage, controller: AbortController): Promise<void> {
+	#openUpload(session: Session, id: number, signal: AbortSignal): ReadableStream<Uint8Array> {
+		const body = new ReadableStream<Uint8Array>({
+			start: (controller) => {
+				session.uploads.set(id, { controller, received: 0 });
+			},
+			cancel: () => {
+				session.uploads.delete(id);
+			},
+		});
+		signal.addEventListener("abort", () => this.#dropUpload(session, id, "Request aborted."), { once: true });
+		return body;
+	}
+
+	async #serve(session: Session, request: ReqMessage, controller: AbortController, body?: ReadableStream<Uint8Array>): Promise<void> {
 		const { signal } = controller;
 		let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 		try {
-			const response = await this.#executor(request, { signal, origin: this.#origin(), secret: this.#secret() });
+			const response = await this.#executor(request, { signal, origin: this.#origin(), secret: this.#secret(), ...(body ? { body } : {}) });
 			reader = response.body?.getReader();
 			signal.addEventListener("abort", () => void reader?.cancel().catch(() => {}), { once: true });
 			if (signal.aborted) return;
 			const headers: Record<string, string> = validContentType(response.contentType) ? { "content-type": response.contentType } : {};
+			session.responded.add(request.id);
 			await this.#send(session, { type: "res", id: request.id, status: response.status, headers });
 			while (reader) {
 				const { done, value } = await reader.read();
@@ -687,6 +771,9 @@ export class RemoteAccess {
 			await this.#send(session, { type: "end", id: request.id, error: "Request failed." }).catch(() => {});
 		} finally {
 			if (session.requests.get(request.id) === controller) session.requests.delete(request.id);
+			session.responded.delete(request.id);
+			session.endedUploads.delete(request.id);
+			this.#dropUpload(session, request.id, "Request finished.");
 			void reader?.cancel().catch(() => {});
 		}
 	}
