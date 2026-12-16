@@ -234,6 +234,17 @@ describe("pairing bundle", () => {
 		throwsWith(() => decodePairing("lh1." + "A".repeat(2000)), "bad_pairing");
 		throwsWith(() => encodePairing({ ...pairing, relay: "ws://x.test" }), "bad_pairing");
 	});
+
+	it("allows plain ws:// relays only on loopback hosts", async () => {
+		const { pairing } = await setup();
+		for (const relay of ["ws://127.0.0.1:8080/ws", "ws://localhost/ws", "ws://[::1]:9/ws"]) {
+			const code = encodePairing({ ...pairing, relay });
+			assert.equal(decodePairing(code).relay, relay);
+		}
+		for (const relay of ["ws://127.0.0.2/ws", "ws://example.com/ws", "ws://localhost.example.com/ws", "ws://user@127.0.0.1/ws", "ws://127.0.0.1/ws?x=1"]) {
+			throwsWith(() => encodePairing({ ...pairing, relay }), "bad_pairing");
+		}
+	});
 });
 
 describe("enrollment", () => {

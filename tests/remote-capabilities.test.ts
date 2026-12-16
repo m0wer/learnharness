@@ -1,0 +1,413 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { executeRemoteRequest, type RemoteResponse } from "../src/server/remote/capabilities.ts";
+import { encodeB64u, MAX_REQUEST_BODY_BYTES, utf8Encode, type ReqMessage } from "../src/remote/protocol.ts";
+
+const ORIGIN = "http://127.0.0.1:4321";
+const SECRET = "s".repeat(64);
+const T = "chat_abc_12345678";
+const OTHER = "chat_zzz_87654321";
+const FORBIDDEN = { error: "Not available on the phone." };
+
+type Call = { url: string; method: string; headers: Record<string, string>; body: string | undefined; signal: AbortSignal | undefined; redirect: string | undefined };
+type Responder = (call: Call) => Response | undefined;
+
+function fixture(responder: Responder = () => undefined, tutor: string | null = T) {
+	const calls: Call[] = [];
+	const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const call: Call = {
+			url: String(input),
+			method: init?.method ?? "GET",
+			headers: { ...(init?.headers as Record<string, string>) },
+			body: init?.body as string | undefined,
+			signal: init?.signal ?? undefined,
+			redirect: init?.redirect,
+		};
+		calls.push(call);
+		const custom = responder(call);
+		if (custom) return custom;
+		if (call.url === `${ORIGIN}/api/chats` && call.method === "GET") {
+			const chats = [
+				{ id: OTHER, kind: "teach", title: "Other", updatedAt: "2026-01-02" },
+				...(tutor ? [{ id: tutor, kind: "tutor", title: "Tutor", createdAt: "a", updatedAt: "b", messageCount: 2, phase: "probe", pendingQuestion: false, pendingProblem: false, busy: false, compacting: false, secret: "x" }] : []),
+			];
+			return Response.json({ chats });
+		}
+		if (call.url === `${ORIGIN}/api/chats` && call.method === "POST") return Response.json({ id: T, title: "Tutor" });
+		return Response.json({ ok: true });
+	}) as typeof fetch;
+	const run = (request: Omit<ReqMessage, "type" | "id">, signal: AbortSignal = new AbortController().signal) =>
+		executeRemoteRequest({ type: "req", id: 1, ...request }, { signal, origin: ORIGIN, secret: SECRET, fetchImpl });
+	const proxied = () => calls.filter((c) => !(c.url === `${ORIGIN}/api/chats` && c.method === "GET" && c.headers.accept === "application/json"));
+	return { calls, run, proxied };
+}
+
+const body = (value: unknown) => encodeB64u(utf8Encode(typeof value === "string" ? value : JSON.stringify(value)));
+const text = async (res: RemoteResponse) => (res.body ? await new Response(res.body).text() : "");
+const json = async (res: RemoteResponse) => JSON.parse(await text(res)) as Record<string, unknown>;
+
+type Allowed = { name: string; req: Omit<ReqMessage, "type" | "id">; url: string; method?: string; sent?: unknown };
+
+const occurrence = { messageId: "m1", contentIndex: 0, toolCallId: "tc1", toolName: "ask_user_question" };
+const chatInput = (input: unknown, chatId = T) => ({ chatId, input });
+
+const ALLOWED: Allowed[] = [
+	{ name: "create tutor", req: { method: "POST", path: "/api/chats", body: body({ kind: "tutor", title: "x", graphContext: { propositions: [] } }) }, url: "/api/chats", sent: { kind: "tutor" } },
+	{ name: "create tutor without body", req: { method: "POST", path: "/api/chats" }, url: "/api/chats", sent: { kind: "tutor" } },
+	{ name: "list", req: { method: "GET", path: "/api/chats" }, url: "/api/chats" },
+	{ name: "record", req: { method: "GET", path: `/api/chats/${T}` }, url: `/api/chats/${T}` },
+	{ name: "stats", req: { method: "GET", path: `/api/chats/${T}?view=stats` }, url: `/api/chats/${T}?view=stats` },
+	{ name: "stream", req: { method: "GET", path: `/api/chats/${T}/stream` }, url: `/api/chats/${T}/stream` },
+	{ name: "image", req: { method: "GET", path: `/api/chats/${T}/images/${"a".repeat(64)}` }, url: `/api/chats/${T}/images/${"a".repeat(64)}` },
+	{ name: "jobs", req: { method: "GET", path: `/api/jobs?chatId=${T}` }, url: `/api/jobs?chatId=${T}` },
+	{ name: "text input", req: { method: "POST", path: "/api/chat", body: body(chatInput({ type: "text", text: "hi" })) }, url: "/api/chat", sent: chatInput({ type: "text", text: "hi" }) },
+	{ name: "continue input", req: { method: "POST", path: "/api/chat", body: body(chatInput({ type: "continue" })) }, url: "/api/chat", sent: chatInput({ type: "continue" }) },
+	{ name: "retry input", req: { method: "POST", path: "/api/chat", body: body(chatInput({ type: "retry" })) }, url: "/api/chat", sent: chatInput({ type: "retry" }) },
+	{ name: "next input", req: { method: "POST", path: "/api/chat", body: body(chatInput({ type: "next" })) }, url: "/api/chat", sent: chatInput({ type: "next" }) },
+	{ name: "answer input", req: { method: "POST", path: "/api/chat", body: body(chatInput({ type: "answer", toolCallId: "tc1", answer: { kind: "mc" } })) }, url: "/api/chat", sent: chatInput({ type: "answer", toolCallId: "tc1", answer: { kind: "mc" } }) },
+	{ name: "thinking input", req: { method: "POST", path: "/api/chat", body: body(chatInput({ type: "thinking", problemCallId: "p1", text: "hm" })) }, url: "/api/chat", sent: chatInput({ type: "thinking", problemCallId: "p1", text: "hm" }) },
+	{ name: "retry-question input", req: { method: "POST", path: "/api/chat", body: body(chatInput({ type: "retry-question", messageId: "m1", contentIndex: 0, toolCallId: "tc1" })) }, url: "/api/chat", sent: chatInput({ type: "retry-question", messageId: "m1", contentIndex: 0, toolCallId: "tc1" }) },
+	{ name: "plugin question answer", req: { method: "POST", path: "/api/chat", body: body(chatInput({ type: "plugin-question-answer", questionId: "q", occurrence, answer: { a: 1 } })) }, url: "/api/chat", sent: chatInput({ type: "plugin-question-answer", questionId: "q", occurrence, answer: { a: 1 } }) },
+	{ name: "plugin problem submission", req: { method: "POST", path: "/api/chat", body: body(chatInput({ type: "plugin-problem-submission", problemId: "p", occurrence, submission: { a: 1 } })) }, url: "/api/chat", sent: chatInput({ type: "plugin-problem-submission", problemId: "p", occurrence, submission: { a: 1 } }) },
+	{ name: "steer", req: { method: "POST", path: `/api/chats/${T}/steer`, body: body({ input: { type: "steer", id: "steer_1", text: "go" } }) }, url: `/api/chats/${T}/steer`, sent: { input: { type: "steer", id: "steer_1", text: "go" } } },
+	{ name: "dismiss", req: { method: "POST", path: `/api/chats/${T}/dismiss`, body: body({ input: { type: "dismiss", toolCallId: "tc1", answer: { dismissed: true, kind: "mc" } } }) }, url: `/api/chats/${T}/dismiss`, sent: { input: { type: "dismiss", toolCallId: "tc1", answer: { dismissed: true, kind: "mc" } } } },
+	{ name: "dismiss problem", req: { method: "POST", path: `/api/chats/${T}/dismiss`, body: body({ input: { type: "dismiss-problem", problemCallId: "p1" } }) }, url: `/api/chats/${T}/dismiss`, sent: { input: { type: "dismiss-problem", problemCallId: "p1" } } },
+	{ name: "artifact ui", req: { method: "POST", path: `/api/chats/${T}/artifact-ui`, body: body({ input: { messageId: "m1", inverted: true } }) }, url: `/api/chats/${T}/artifact-ui`, sent: { input: { messageId: "m1", inverted: true } } },
+	{ name: "side chats list", req: { method: "GET", path: `/api/chats/${T}/side-chats` }, url: `/api/chats/${T}/side-chats` },
+	{ name: "side chat ask", req: { method: "POST", path: `/api/chats/${T}/side-chats`, body: body({ threadId: "side_1", text: " why? ", quotes: [], attachments: ["/etc/passwd"] }) }, url: `/api/chats/${T}/side-chats`, sent: { threadId: "side_1", text: "why?", quotes: [] } },
+	{ name: "side chat watch", req: { method: "GET", path: `/api/chats/${T}/side-chats/side_1` }, url: `/api/chats/${T}/side-chats/side_1` },
+	{ name: "side chat open (PUT tunnels PATCH)", req: { method: "PUT", path: `/api/chats/${T}/side-chats/side_1`, body: body({ open: false }) }, url: `/api/chats/${T}/side-chats/side_1`, method: "PATCH", sent: { open: false } },
+	{ name: "side chat stop", req: { method: "POST", path: `/api/chats/${T}/side-chats/side_1/stop` }, url: `/api/chats/${T}/side-chats/side_1/stop` },
+	{ name: "activity", req: { method: "GET", path: "/api/activity" }, url: "/api/activity" },
+	{ name: "abort turn", req: { method: "POST", path: "/api/activity/abort", body: body({ kind: "turn", id: T }) }, url: "/api/activity/abort", sent: { kind: "turn", id: T } },
+	{ name: "events", req: { method: "GET", path: "/api/events" }, url: "/api/events" },
+];
+
+describe("allowed routes", () => {
+	for (const item of ALLOWED) {
+		it(`${item.name} replays the exact request`, async () => {
+			const { run, proxied } = fixture();
+			const controller = new AbortController();
+			const res = await run({ ...item.req, headers: { accept: "*/*", "content-type": "text/plain", "last-event-id": "7" } }, controller.signal);
+			assert.equal(res.status, 200);
+			const [call, ...more] = proxied();
+			assert.equal(more.length, 0);
+			assert.equal(call!.url, ORIGIN + item.url);
+			assert.equal(call!.method, item.method ?? item.req.method);
+			assert.equal(call!.redirect, "manual");
+			assert.equal(call!.signal, controller.signal);
+			assert.equal(call!.headers["x-learnharness-desktop"], SECRET);
+			assert.equal(call!.headers["content-type"], item.sent === undefined ? undefined : "application/json");
+			assert.deepEqual(Object.keys(call!.headers).filter((h) => !["x-learnharness-desktop", "content-type", "accept", "last-event-id"].includes(h)), []);
+			assert.deepEqual(call!.body === undefined ? undefined : JSON.parse(call!.body), item.sent);
+			assert.equal(call!.headers.accept, "*/*");
+		});
+	}
+
+	it("forwards last-event-id only to event streams and drops unknown accept values", async () => {
+		const { run, proxied } = fixture();
+		await run({ method: "GET", path: "/api/events", headers: { accept: "text/event-stream", "last-event-id": "42" } });
+		await run({ method: "GET", path: `/api/chats/${T}`, headers: { accept: "text/html", "last-event-id": "42" } });
+		const [events, record] = proxied();
+		assert.equal(events!.headers.accept, "text/event-stream");
+		assert.equal(events!.headers["last-event-id"], "42");
+		assert.equal(record!.headers.accept, undefined);
+		assert.equal(record!.headers["last-event-id"], undefined);
+	});
+});
+
+describe("refusals", () => {
+	const bad = (input: unknown, extra: Record<string, unknown> = {}) => body({ chatId: T, input, ...extra });
+	const REFUSED: [string, Omit<ReqMessage, "type" | "id">][] = [
+		["rename tutor", { method: "PUT", path: `/api/chats/${T}`, body: body({ title: "x" }) }],
+		["delete tutor", { method: "DELETE", path: `/api/chats/${T}?mode=delete-nodes` }],
+		["tutor settings", { method: "PUT", path: `/api/chats/${T}/settings`, body: body({}) }],
+		["tutor markdown", { method: "GET", path: `/api/chats/${T}/markdown` }],
+		["other chat record", { method: "GET", path: `/api/chats/${OTHER}` }],
+		["other chat stream", { method: "GET", path: `/api/chats/${OTHER}/stream` }],
+		["other chat side chats", { method: "GET", path: `/api/chats/${OTHER}/side-chats` }],
+		["other chat jobs", { method: "GET", path: `/api/jobs?chatId=${OTHER}` }],
+		["jobs without chat", { method: "GET", path: "/api/jobs" }],
+		["jobs extra query", { method: "GET", path: `/api/jobs?chatId=${T}&x=1` }],
+		["record unknown query", { method: "GET", path: `/api/chats/${T}?view=full` }],
+		["image bad hash", { method: "GET", path: `/api/chats/${T}/images/${"A".repeat(64)}` }],
+		["chat for other chat", { method: "POST", path: "/api/chat", body: body({ chatId: OTHER, input: { type: "text", text: "x" } }) }],
+		["chat unknown input", { method: "POST", path: "/api/chat", body: bad({ type: "wake" }) }],
+		["chat steers input", { method: "POST", path: "/api/chat", body: bad({ type: "steers", steers: [] }) }],
+		["chat with images", { method: "POST", path: "/api/chat", body: bad({ type: "text", text: "x", images: [{ type: "image", data: "AA", mimeType: "image/png" }] }) }],
+		["chat answer with images", { method: "POST", path: "/api/chat", body: bad({ type: "answer", toolCallId: "t", answer: { images: {} } }) }],
+		["chat with file path", { method: "POST", path: "/api/chat", body: bad({ type: "text", text: "x", path: "/etc/passwd" }) }],
+		["chat with model override", { method: "POST", path: "/api/chat", body: bad({ type: "text", text: "x", model: { provider: "p", id: "m" } }) }],
+		["chat with tools override", { method: "POST", path: "/api/chat", body: bad({ type: "text", text: "x", tools: ["read"] }) }],
+		["chat with extra body key", { method: "POST", path: "/api/chat", body: bad({ type: "text", text: "x" }, { model: "m" }) }],
+		["chat GET", { method: "GET", path: "/api/chat" }],
+		["steer with images", { method: "POST", path: `/api/chats/${T}/steer`, body: body({ input: { type: "steer", id: "s", text: "x", images: [] } }) }],
+		["steer wrong type", { method: "POST", path: `/api/chats/${T}/steer`, body: body({ input: { type: "text", text: "x" } }) }],
+		["dismiss wrong type", { method: "POST", path: `/api/chats/${T}/dismiss`, body: body({ input: { type: "text", text: "x" } }) }],
+		["dismiss with images", { method: "POST", path: `/api/chats/${T}/dismiss`, body: body({ input: { type: "dismiss", toolCallId: "t", answer: { dismissed: true, images: {} } } }) }],
+		["steer other chat", { method: "POST", path: `/api/chats/${OTHER}/steer`, body: body({ input: { type: "steer", id: "s", text: "x" } }) }],
+		["side chat delete", { method: "DELETE", path: `/api/chats/${T}/side-chats/side_1` }],
+		["side chat raw PATCH-like POST", { method: "POST", path: `/api/chats/${T}/side-chats/side_1`, body: body({ open: true }) }],
+		["abort other chat", { method: "POST", path: "/api/activity/abort", body: body({ kind: "turn", id: OTHER }) }],
+		["abort job", { method: "POST", path: "/api/activity/abort", body: body({ kind: "job", id: "job_1" }) }],
+		["abort extraction", { method: "POST", path: "/api/activity/abort", body: body({ kind: "extraction", id: T }) }],
+		["abort extra key", { method: "POST", path: "/api/activity/abort", body: body({ kind: "turn", id: T, x: 1 }) }],
+		["events POST", { method: "POST", path: "/api/events" }],
+		["models refresh", { method: "POST", path: "/api/models" }],
+		["settings write", { method: "PUT", path: "/api/settings/models", body: body({}) }],
+		["settings PUT", { method: "PUT", path: "/api/settings", body: body({}) }],
+		["prompts", { method: "GET", path: "/api/settings/prompts" }],
+		["theme write", { method: "POST", path: "/api/themes", body: body({}) }],
+		["theme delete", { method: "DELETE", path: "/api/themes/mine" }],
+		["keys", { method: "GET", path: "/api/keys" }],
+		["key write", { method: "POST", path: "/api/keys", body: body({}) }],
+		["graph", { method: "GET", path: "/api/graph" }],
+		["graph import", { method: "POST", path: "/api/graph/import", body: body({}) }],
+		["plugin call", { method: "POST", path: "/api/plugins/x/call", body: body({}) }],
+		["plugin write", { method: "POST", path: "/api/plugins", body: body({}) }],
+		["plugin catalog", { method: "GET", path: "/api/plugin-catalog" }],
+		["subscription control", { method: "POST", path: "/api/subscriptions", body: body({}) }],
+		["stt", { method: "POST", path: "/api/stt/transcribe/local", body: body({}) }],
+		["custom provider", { method: "GET", path: "/api/custom-provider" }],
+		["antigravity", { method: "GET", path: "/api/antigravity" }],
+		["claude code", { method: "GET", path: "/api/claude-code" }],
+		["remote control", { method: "GET", path: "/api/remote/status" }],
+		["remote write", { method: "POST", path: "/api/remote/pair", body: body({}) }],
+		["search", { method: "GET", path: "/api/search?q=x" }],
+		["stub with query", { method: "GET", path: "/api/themes?x=1" }],
+	];
+	for (const [name, req] of REFUSED) {
+		it(`refuses ${name} without calling the app`, async () => {
+			const { run, proxied } = fixture();
+			const res = await run(req);
+			assert.ok(res.status === 403 || res.status === 400, `status ${res.status}`);
+			assert.equal(res.contentType, "application/json");
+			if (res.status === 403) assert.deepEqual(await json(res), FORBIDDEN);
+			assert.deepEqual(proxied(), []);
+		});
+	}
+
+	const MALFORMED = [
+		"/", "/api", "/chats", "http://evil.test/api/chats", "//evil.test/api/chats", "/api//chats", "/api/chats/", "/api/../etc/passwd", "/api/chats/../keys",
+		`/api/chats/${T}/..`, `/api/chats/${T}/%2e%2e/keys`, `/api/chats%2f${T}`, `/api/chats/${T}%2fsteer`, "/api\\chats", "/api/chats#x", "/api/chats/ x",
+		"/api/chats/./x", "/api/unknown", "/api/chats?%00", `/api/chats/${T}/images/${"a".repeat(64)}/`, "/API/chats", "/api/chats\n",
+	];
+	for (const path of MALFORMED) {
+		it(`404s malformed path ${JSON.stringify(path)} without calling the app`, async () => {
+			const { run, calls } = fixture();
+			const res = await run({ method: "GET", path });
+			assert.equal(res.status, 404);
+			assert.deepEqual(calls, []);
+		});
+	}
+
+	it("400s bad base64, invalid JSON, oversize bodies and bodies on bodiless routes", async () => {
+		const { run, calls } = fixture();
+		const post = (path: string, b: string) => run({ method: "POST", path, body: b });
+		assert.equal((await post("/api/chat", "!!!")).status, 400);
+		assert.equal((await post("/api/chat", body("{nope"))).status, 400);
+		assert.equal((await post("/api/chat", body(chatInput({ type: "text", text: "x".repeat(MAX_REQUEST_BODY_BYTES) })))).status, 400);
+		assert.equal((await post("/api/chat", body(chatInput({ type: "text", text: "" })))).status, 400);
+		assert.equal((await post(`/api/chats/${T}/side-chats/side_1/stop`, body("{}"))).status, 400);
+		assert.equal((await post(`/api/chats/${T}/artifact-ui`, body({ input: { messageId: "m", inverted: "yes" } }))).status, 400);
+		assert.equal((await post(`/api/chats/${T}/side-chats`, body({ text: "" }))).status, 400);
+		assert.equal((await run({ method: "PUT", path: `/api/chats/${T}/side-chats/side_1`, body: body({ open: "no" }) })).status, 400);
+		assert.deepEqual(calls.filter((c) => c.url !== `${ORIGIN}/api/chats`), []);
+	});
+
+	it("refuses creating a non-tutor chat", async () => {
+		const { run, proxied } = fixture();
+		const res = await run({ method: "POST", path: "/api/chats", body: body({ kind: "practice" }) });
+		assert.equal(res.status, 403);
+		assert.deepEqual(proxied(), []);
+	});
+
+	it("refuses everything but create and stubs when there is no tutor chat", async () => {
+		const { run, proxied } = fixture((call) => (call.method === "POST" ? Response.json({ id: T, title: "Tutor" }) : undefined), null);
+		for (const req of [
+			{ method: "GET" as const, path: `/api/chats/${T}` },
+			{ method: "POST" as const, path: "/api/chat", body: body(chatInput({ type: "text", text: "x" })) },
+			{ method: "GET" as const, path: "/api/events" },
+			{ method: "GET" as const, path: "/api/activity" },
+			{ method: "GET" as const, path: `/api/jobs?chatId=${T}` },
+		]) assert.equal((await run(req)).status, 403);
+		assert.deepEqual(proxied(), []);
+		assert.equal((await run({ method: "GET", path: "/api/themes" })).status, 200);
+		assert.deepEqual(await json(await run({ method: "GET", path: "/api/chats" })), { chats: [] });
+		assert.equal((await run({ method: "POST", path: "/api/chats", body: body({ kind: "tutor" }) })).status, 200);
+	});
+});
+
+describe("stubs", () => {
+	for (const [path, check] of [
+		["/api/themes", (v: Record<string, unknown>) => Array.isArray(v.themes) && v.themes.length > 0],
+		["/api/plugins", (v: Record<string, unknown>) => Array.isArray(v.plugins) && v.plugins.length === 0 && v.communityEnabled === false],
+		["/api/subscriptions", (v: Record<string, unknown>) => Array.isArray(v.native) && v.native.length === 0],
+		["/api/settings", (v: Record<string, unknown>) => v.settings === null && v.dictationEngine === null],
+		["/api/models", (v: Record<string, unknown>) => Array.isArray(v.models) && v.models.length === 0 && v.defaults === null && Array.isArray(v.providers)],
+	] as const) {
+		it(`${path} answers locally`, async () => {
+			const { run, calls } = fixture();
+			const res = await run({ method: "GET", path });
+			assert.equal(res.status, 200);
+			assert.equal(check(await json(res)), true);
+			assert.deepEqual(calls, []);
+		});
+	}
+});
+
+describe("projections", () => {
+	it("keeps only the fields the tutor view reads from the record", async () => {
+		const record = {
+			id: T, title: "Tutor", kind: "tutor", createdAt: "a", updatedAt: "b", messages: [{ id: "m1" }], settings: { thinkingLevel: "low" },
+			turns: [{ id: "t" }], pricing: { total: 1 }, turnInFlight: false, turnError: "e", compacting: false,
+			pluginQuestionAvailability: { questionId: "q", status: "available" }, pluginProblemAvailability: { problemId: "p", status: "available" },
+			extractions: [{ x: 1 }], coverage: { c: 1 }, tree: { n: 1 }, sideChats: [{ id: "s" }], version: 1000001, imageSnapshots: {}, antigravityResume: {},
+		};
+		const { run } = fixture((call) => (call.url.endsWith(`/api/chats/${T}`) ? Response.json(record) : undefined));
+		const out = await json(await run({ method: "GET", path: `/api/chats/${T}` }));
+		const { extractions, coverage, tree, sideChats, version, imageSnapshots, antigravityResume, ...kept } = record;
+		void [extractions, coverage, tree, sideChats, version, imageSnapshots, antigravityResume];
+		assert.deepEqual(out, kept);
+	});
+
+	it("projects stats to turns and pricing", async () => {
+		const { run } = fixture((call) => (call.url.includes("view=stats") ? Response.json({ turns: [], pricing: { t: 1 }, extra: 1 }) : undefined));
+		assert.deepEqual(await json(await run({ method: "GET", path: `/api/chats/${T}?view=stats` })), { turns: [], pricing: { t: 1 } });
+	});
+
+	it("lists only the tutor chat summary", async () => {
+		const { run } = fixture();
+		const out = await json(await run({ method: "GET", path: "/api/chats" }));
+		assert.deepEqual(out, { chats: [{ id: T, title: "Tutor", createdAt: "a", updatedAt: "b", kind: "tutor", messageCount: 2, phase: "probe", pendingQuestion: false, pendingProblem: false, busy: false, compacting: false }] });
+	});
+
+	it("projects create to id and title", async () => {
+		const { run } = fixture((call) => (call.method === "POST" ? Response.json({ id: T, title: "Tutor", leak: 1 }) : undefined));
+		assert.deepEqual(await json(await run({ method: "POST", path: "/api/chats", body: body({ kind: "tutor" }) })), { id: T, title: "Tutor" });
+	});
+
+	it("keeps only tutor jobs and drops workers, extractions and graph state from activity", async () => {
+		const feed = {
+			jobs: [{ id: "j1", chatId: T, title: "Tutor" }, { id: "j2", chatId: OTHER, title: "Other" }],
+			pluginWorkers: [{ id: "w" }], extractions: [{ id: "e" }], graphRevision: 9,
+		};
+		const { run } = fixture((call) => (call.url.endsWith("/api/activity") ? Response.json(feed) : undefined));
+		assert.deepEqual(await json(await run({ method: "GET", path: "/api/activity" })), {
+			jobs: [{ id: "j1", chatId: T, title: "Tutor" }], pluginWorkers: [], extractions: [], graphRevision: 0,
+		});
+	});
+
+	it("reduces upstream errors on projected routes to error and code", async () => {
+		const { run } = fixture((call) => (call.url.endsWith(`/api/chats/${T}`) ? Response.json({ error: "Not found", code: "x", detail: "/home/u/secret" }, { status: 404 }) : undefined));
+		const res = await run({ method: "GET", path: `/api/chats/${T}` });
+		assert.equal(res.status, 404);
+		assert.deepEqual(await json(res), { error: "Not found", code: "x" });
+	});
+
+	it("passes unprojected upstream status and body through", async () => {
+		const { run } = fixture((call) => (call.url.endsWith("/api/chat") ? Response.json({ code: "models_not_configured" }, { status: 503 }) : undefined));
+		const res = await run({ method: "POST", path: "/api/chat", body: body(chatInput({ type: "continue" })) });
+		assert.equal(res.status, 503);
+		assert.equal(res.contentType, "application/json");
+		assert.deepEqual(await json(res), { code: "models_not_configured" });
+	});
+});
+
+describe("transport behavior", () => {
+	it("turns redirects into 502 and never follows them", async () => {
+		const { run, proxied } = fixture((call) => (call.url.endsWith(`/api/chats/${T}/stream`) ? new Response(null, { status: 302, headers: { location: "http://evil.test/" } }) : undefined));
+		const res = await run({ method: "GET", path: `/api/chats/${T}/stream` });
+		assert.equal(res.status, 502);
+		assert.equal(proxied().length, 1);
+	});
+
+	it("propagates abort", async () => {
+		const controller = new AbortController();
+		const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			if (String(input).endsWith("/api/chats")) return Response.json({ chats: [{ id: T, kind: "tutor" }] });
+			return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)));
+		}) as typeof fetch;
+		const pending = executeRemoteRequest({ type: "req", id: 1, method: "GET", path: `/api/chats/${T}` }, { signal: controller.signal, origin: ORIGIN, secret: SECRET, fetchImpl });
+		await new Promise((resolve) => setImmediate(resolve));
+		controller.abort(new Error("cancelled"));
+		await assert.rejects(pending, /cancelled/);
+	});
+
+	it("reports an unreachable app as 502", async () => {
+		const fetchImpl = (async () => { throw new TypeError("fetch failed"); }) as typeof fetch;
+		const created = await executeRemoteRequest({ type: "req", id: 1, method: "POST", path: "/api/chats" }, { signal: new AbortController().signal, origin: ORIGIN, secret: SECRET, fetchImpl });
+		assert.equal(created.status, 502);
+	});
+
+	it("streams raw stream bodies without buffering", async () => {
+		const { run } = fixture((call) => (call.url.endsWith("/stream") ? new Response("data: {}\n\n", { headers: { "content-type": "text/event-stream" } }) : undefined));
+		const res = await run({ method: "GET", path: `/api/chats/${T}/stream` });
+		assert.equal(res.contentType, "text/event-stream");
+		assert.equal(await text(res), "data: {}\n\n");
+	});
+});
+
+describe("event filter", () => {
+	const frame = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+	const SOURCE = [
+		": ping\n\n",
+		frame("turn-started", { chatId: T }),
+		frame("turn-started", { chatId: OTHER }),
+		frame("turn-settled", { chatId: T, extra: "leak" }),
+		frame("record-changed", { chatId: OTHER }),
+		frame("record-changed", { chatId: T }),
+		frame("compaction-changed", { chatId: T, running: true }),
+		frame("compaction-changed", { chatId: OTHER, running: true }),
+		frame("side-chats-changed", { chatId: T }),
+		frame("jobs-changed", { chatId: T }),
+		frame("jobs-changed", { chatId: OTHER }),
+		frame("jobs-changed", {}),
+		frame("chats-changed", {}),
+		frame("activity-changed", {}),
+		frame("plugins-changed", { communityEnabled: true }),
+		frame("plugin-message", { pluginId: "p", topic: "t", data: 1 }),
+		frame("sources-changed", {}),
+		frame("subscriptions-changed", {}),
+		frame("turn-started", "garbage"),
+		": comment with secrets\n\n",
+		"event: turn-started\ndata: {not json\n\n",
+	].join("");
+	const EXPECTED = [
+		": ping\n\n",
+		frame("turn-started", { chatId: T }),
+		frame("turn-settled", { chatId: T }),
+		frame("record-changed", { chatId: T }),
+		frame("compaction-changed", { chatId: T, running: true }),
+		frame("side-chats-changed", { chatId: T }),
+		frame("jobs-changed", { chatId: T }),
+		frame("jobs-changed", {}),
+	].join("");
+
+	const streamOf = (chunks: Uint8Array[]) => new ReadableStream<Uint8Array>({ start(c) { for (const chunk of chunks) c.enqueue(chunk); c.close(); } });
+
+	for (const size of [1, 3, 7, 64, 100000]) {
+		it(`filters across ${size}-byte chunk boundaries`, async () => {
+			const bytes = new TextEncoder().encode(SOURCE);
+			const chunks: Uint8Array[] = [];
+			for (let i = 0; i < bytes.length; i += size) chunks.push(bytes.slice(i, i + size));
+			const { run } = fixture((call) => (call.url.endsWith("/api/events") ? new Response(streamOf(chunks), { headers: { "content-type": "text/event-stream" } }) : undefined));
+			const res = await run({ method: "GET", path: "/api/events" });
+			assert.equal(res.status, 200);
+			assert.equal(res.contentType, "text/event-stream");
+			assert.equal(await text(res), EXPECTED);
+		});
+	}
+
+	it("handles CRLF framing", async () => {
+		const crlf = SOURCE.replace(/\n/g, "\r\n");
+		const { run } = fixture((call) => (call.url.endsWith("/api/events") ? new Response(crlf, { headers: { "content-type": "text/event-stream" } }) : undefined));
+		assert.equal(await text(await run({ method: "GET", path: "/api/events" })), EXPECTED);
+	});
+
+	it("errors the stream when a frame never terminates", async () => {
+		const { run } = fixture((call) => (call.url.endsWith("/api/events") ? new Response("data: " + "x".repeat(100 * 1024)) : undefined));
+		const res = await run({ method: "GET", path: "/api/events" });
+		await assert.rejects(text(res), /too large/);
+	});
+});

@@ -72,3 +72,5 @@ export { antigravityInstallationResponse } from "./antigravity.ts";
 // No import side effects; the boot sync lives in stores.ts.
 export * from "./custom-provider.ts";
 export { customProviderGet, customProviderMutation } from "./custom-provider-http.ts";
+export { withRemoteAccess, readJsonBody } from "./remote/access.ts";
+export { parseRemoteSettings, RemoteError } from "./remote/connector.ts";
