@@ -1,5 +1,4 @@
 import { ChatInputError, parseChatInput, parseDismissInput, parseUserSteerInput } from "../../core/input-events.ts";
-import { BACKGROUND_MODEL_ROLES, MODEL_SLOTS } from "../../core/settings.ts";
 import { parseSideAskInput, parseSideOpenInput, SideChatInputError } from "../../core/side-chat.ts";
 import { BUILTIN_THEMES } from "../../core/themes.ts";
 import { decodeB64u, MAX_REQUEST_BODY_BYTES, utf8Decode, type ReqMessage } from "../../remote/protocol.ts";
@@ -70,13 +69,6 @@ const STUBS: Record<string, unknown> = {
 		native: [],
 	},
 	settings: { settings: null, dictationEngine: null },
-	models: {
-		models: [],
-		defaults: null,
-		rolePins: Object.fromEntries(BACKGROUND_MODEL_ROLES.map((role) => [role, null])),
-		slots: Object.fromEntries(MODEL_SLOTS.map((slot) => [slot, null])),
-		providers: [],
-	},
 };
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -324,8 +316,9 @@ async function plan(ctx: Ctx, request: ReqMessage): Promise<Plan> {
 	const { method } = request;
 	const root = segments[1]!;
 	if (!DENIED_ROOTS.has(root)) throw notFound();
-	if (root in STUBS) {
+	if (root in STUBS || root === "models") {
 		if (method !== "GET" || segments.length !== 2 || query) throw refuse();
+		if (root === "models") return { kind: "reply", status: 503, json: { error: "Models are chosen on the computer." } };
 		return { kind: "reply", status: 200, json: STUBS[root] };
 	}
 	if (root === "chats") return planChat(ctx, request, segments, query);

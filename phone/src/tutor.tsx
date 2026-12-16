@@ -7,9 +7,9 @@ import { PluginsProvider } from "@/components/plugins";
 import { SidebarProvider } from "@/components/sidebar";
 import { InteractionLayersProvider } from "@/components/interaction-layers";
 import { HostContentRootContext, HostRouteLifetimeProvider } from "@/components/host-content-root";
-import { effectiveColors, isBuiltinThemeId, resolveTheme, slotsConfigured, themeVars, type AppearanceSettings, type LhMessage, type Theme } from "@/src/core";
+import { effectiveColors, isBuiltinThemeId, resolveTheme, themeVars, type AppearanceSettings, type LhMessage, type Theme } from "@/src/core";
 
-interface Boot { appearance: AppearanceSettings | undefined; theme: Theme; configured: boolean }
+interface Boot { appearance: AppearanceSettings | undefined; theme: Theme }
 interface ChatRecord { id: string; title: string; kind?: "teach" | "practice" | "tutor"; messages: LhMessage[]; turnInFlight?: boolean; turnError?: string; compacting?: boolean }
 
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
@@ -19,7 +19,7 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 async function readBoot(): Promise<Boot> {
-	const { settings } = await json<{ settings: { appearance?: AppearanceSettings; models?: Parameters<typeof slotsConfigured>[0] } | null }>("/api/settings");
+	const { settings } = await json<{ settings: { appearance?: AppearanceSettings } | null }>("/api/settings");
 	const appearance = settings?.appearance;
 	const id = appearance?.theme;
 	const customs = id && !isBuiltinThemeId(id) ? (await json<{ themes: Theme[] }>("/api/themes")).themes.filter((t) => t.id === id) : [];
@@ -27,7 +27,7 @@ async function readBoot(): Promise<Boot> {
 	const root = document.documentElement;
 	root.className = theme.mode;
 	for (const [name, value] of Object.entries(themeVars(effectiveColors(theme, appearance), theme.mode))) root.style.setProperty(name, value);
-	return { appearance, theme, configured: slotsConfigured(settings?.models) };
+	return { appearance, theme };
 }
 
 const Notice = ({ children }: { children: string }) => <div className="p-4 text-sm text-muted-foreground">{children}</div>;
@@ -50,7 +50,7 @@ function OpenTutor() {
 	return <Notice>{error || "Opening Tutor..."}</Notice>;
 }
 
-function TutorChat({ id, configured }: { id: string; configured: boolean }) {
+function TutorChat({ id }: { id: string }) {
 	const [chat, setChat] = useState<ChatRecord | "missing" | null>(null);
 	useEffect(() => {
 		let live = true;
@@ -60,13 +60,13 @@ function TutorChat({ id, configured }: { id: string; configured: boolean }) {
 	if (chat === null) return <Notice>Loading...</Notice>;
 	if (chat === "missing") return <Notice>Tutor chat not found.</Notice>;
 	return <Chat key={chat.id} chatId={chat.id} title={chat.title} kind={chat.kind ?? "teach"} initialMessages={chat.messages}
-		initialError={chat.turnError} initialConfigured={configured} initiallyInFlight={chat.turnInFlight} initiallyCompacting={chat.compacting} />;
+		initialError={chat.turnError} initialConfigured initiallyInFlight={chat.turnInFlight} initiallyCompacting={chat.compacting} />;
 }
 
-function Routes({ configured }: { configured: boolean }) {
+function Routes() {
 	const pathname = usePathname();
 	const match = /^\/chat\/([A-Za-z0-9_-]+)$/.exec(pathname);
-	return match ? <TutorChat id={match[1]!} configured={configured} /> : <OpenTutor />;
+	return match ? <TutorChat id={match[1]!} /> : <OpenTutor />;
 }
 
 export function TutorScreen() {
@@ -91,7 +91,7 @@ export function TutorScreen() {
 							<HostContentRootContext.Provider value={contentRoot}>
 								<InteractionLayersProvider>
 									<div ref={setContentRoot} className="relative isolate min-w-0 flex-1">
-										<Routes configured={boot.configured} />
+										<Routes />
 									</div>
 								</InteractionLayersProvider>
 							</HostContentRootContext.Provider>
