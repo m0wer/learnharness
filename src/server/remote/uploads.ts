@@ -86,24 +86,24 @@ async function usage(root: string): Promise<{ bytes: number; files: number }> {
 	let files = 0;
 	let folders;
 	try {
-		folders = await fs.readdir(root, { withFileTypes: true });
+		folders = await fs.readdir(/* turbopackIgnore: true */ root, { withFileTypes: true });
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { bytes, files };
 		throw error;
 	}
 	for (const folder of folders) {
 		if (!folder.isDirectory()) continue;
-		const directory = path.join(root, folder.name);
+		const directory = path.join(/* turbopackIgnore: true */ root, folder.name);
 		let entries;
 		try {
-			entries = await fs.readdir(directory, { withFileTypes: true });
+			entries = await fs.readdir(/* turbopackIgnore: true */ directory, { withFileTypes: true });
 		} catch {
 			continue;
 		}
 		for (const entry of entries) {
 			if (!entry.isFile()) continue;
 			try {
-				bytes += (await fs.stat(path.join(directory, entry.name))).size;
+				bytes += (await fs.stat(/* turbopackIgnore: true */ path.join(/* turbopackIgnore: true */ directory, entry.name))).size;
 				files += 1;
 			} catch {
 				continue;
@@ -149,11 +149,11 @@ async function receive(
 	const used = await usage(root);
 	if (used.files + 1 > limits.maxFiles) throw storageFull(`The upload folder already holds ${limits.maxFiles} files.`);
 	if (used.bytes >= limits.maxTotalBytes) throw storageFull(`The upload folder is full (${megabytes(limits.maxTotalBytes)} limit).`);
-	await fs.mkdir(root, { recursive: true, mode: 0o700 });
-	const directory = path.join(root, `${stamp((options.now ?? (() => new Date()))())}-${randomBytes(4).toString("hex")}`);
-	await fs.mkdir(directory, { mode: 0o700 });
-	const cleanup = () => fs.rm(directory, { recursive: true, force: true }).catch(() => undefined);
-	const final = path.join(directory, name);
+	await fs.mkdir(/* turbopackIgnore: true */ root, { recursive: true, mode: 0o700 });
+	const directory = path.join(/* turbopackIgnore: true */ root, `${stamp((options.now ?? (() => new Date()))())}-${randomBytes(4).toString("hex")}`);
+	await fs.mkdir(/* turbopackIgnore: true */ directory, { mode: 0o700 });
+	const cleanup = () => fs.rm(/* turbopackIgnore: true */ directory, { recursive: true, force: true }).catch(() => undefined);
+	const final = path.join(/* turbopackIgnore: true */ directory, name);
 	let handle: fs.FileHandle | undefined;
 	let timedOut = false;
 	const reader = body.getReader();
@@ -164,7 +164,7 @@ async function receive(
 		stop();
 	}, options.timeoutMs ?? TIMEOUT_MS);
 	try {
-		handle = await fs.open(`${final}.part`, "wx", 0o600);
+		handle = await fs.open(/* turbopackIgnore: true */ `${final}.part`, "wx", 0o600);
 		let size = 0;
 		for (;;) {
 			const { done, value } = await reader.read();
@@ -180,7 +180,7 @@ async function receive(
 		await handle.sync();
 		await handle.close();
 		handle = undefined;
-		await fs.rename(`${final}.part`, final);
+		await fs.rename(/* turbopackIgnore: true */ `${final}.part`, final);
 		return { file: final, size, cleanup };
 	} catch (error) {
 		stop();
