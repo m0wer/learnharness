@@ -55,6 +55,7 @@ const PACING_BURST = 20;
 const PACING_PER_SECOND = 4;
 const TOKEN_EPSILON = 1e-9;
 const METHODS = new Set(["GET", "POST", "PUT", "DELETE"]);
+const BULK_UPLOAD_PATH = "/api/phone/uploads";
 
 type Upload = { next(): Promise<Uint8Array | null>; cancel(): void };
 
@@ -128,7 +129,15 @@ function streamUpload(stream: ReadableStream<Uint8Array>): Upload {
 
 type Paced = { task: () => Promise<void>; resolve: () => void; reject: (error: unknown) => void };
 
-class Pacer {
+export type Lane = "interactive" | "bulk";
+
+/** Only the data records of a phone file upload are bulk; dictation and everything else stay interactive. */
+export function laneOf(message: Pick<ReqMessage, "method" | "path">): Lane {
+	return message.method === "POST" && message.path.split("?")[0] === BULK_UPLOAD_PATH ? "bulk" : "interactive";
+}
+
+/** One token bucket for every record. Queued interactive records always leave before queued bulk ones. */
+export class Pacer {
 	#burst: number;
 	#perSecond: number;
 	#now: () => number;
@@ -137,6 +146,7 @@ class Pacer {
 	#tokens: number;
 	#last: number;
 	#queue: Paced[] = [];
+	#bulk: Paced[] = [];
 	#timer: unknown = null;
 	#tail: Promise<void> = Promise.resolve();
 	#closed = false;
@@ -151,10 +161,10 @@ class Pacer {
 		this.#last = this.#now();
 	}
 
-	send(task: () => Promise<void>): Promise<void> {
+	send(task: () => Promise<void>, lane: Lane = "interactive"): Promise<void> {
 		if (this.#closed) return Promise.reject(new Error("closed"));
 		return new Promise<void>((resolve, reject) => {
-			this.#queue.push({ task, resolve, reject });
+			(lane === "bulk" ? this.#bulk : this.#queue).push({ task, resolve, reject });
 			this.#drain();
 		});
 	}
@@ -163,19 +173,19 @@ class Pacer {
 		this.#closed = true;
 		if (this.#timer !== null) this.#clearTimer(this.#timer);
 		this.#timer = null;
-		for (const entry of this.#queue.splice(0)) entry.reject(new Error("closed"));
+		for (const entry of [...this.#queue.splice(0), ...this.#bulk.splice(0)]) entry.reject(new Error("closed"));
 	}
 
 	#drain(): void {
 		const now = this.#now();
 		this.#tokens = Math.min(this.#burst, this.#tokens + (Math.max(0, now - this.#last) * this.#perSecond) / 1000);
 		this.#last = now;
-		while (this.#queue.length > 0 && this.#tokens >= 1 - TOKEN_EPSILON) {
+		while (this.#queue.length + this.#bulk.length > 0 && this.#tokens >= 1 - TOKEN_EPSILON) {
 			this.#tokens -= 1;
-			const entry = this.#queue.shift() as Paced;
+			const entry = (this.#queue.shift() ?? this.#bulk.shift()) as Paced;
 			this.#tail = this.#tail.then(entry.task).then(entry.resolve, entry.reject);
 		}
-		if (this.#queue.length > 0 && this.#timer === null) {
+		if (this.#queue.length + this.#bulk.length > 0 && this.#timer === null) {
 			const wait = Math.max(1, Math.ceil(((1 - this.#tokens) * 1000) / this.#perSecond));
 			this.#timer = this.#setTimer(() => {
 				this.#timer = null;
@@ -537,14 +547,14 @@ export class PhoneConnection {
 		this.#onSocketLost(1006);
 	}
 
-	#sendMessage(session: Session, message: AppMessage, wanted: () => boolean = () => true): Promise<void> {
+	#sendMessage(session: Session, message: AppMessage, wanted: () => boolean = () => true, lane: Lane = "interactive"): Promise<void> {
 		return session.pacer.send(async () => {
 			const channel = session.channel;
 			if (!channel) throw new Error("no channel");
 			if (!wanted()) return;
 			const record = await channel.seal(message);
 			if (this.#session === session) this.#socket?.send(JSON.stringify(record));
-		});
+		}, lane);
 	}
 
 	#sessionFailed(session: Session): void {
@@ -674,6 +684,7 @@ export class PhoneConnection {
 
 	async #upload(session: Session, pending: Pending, upload: Upload): Promise<void> {
 		const live = () => this.#session === session && pending.upload === upload;
+		const lane = laneOf(pending.message);
 		let total = 0;
 		try {
 			for (;;) {
@@ -693,7 +704,7 @@ export class PhoneConnection {
 						this.#abortPending(pending, new TypeError("Request body is too large"));
 						return;
 					}
-					await this.#sendMessage(session, { type: "data", id: pending.id, d: encodeB64u(part) }, live);
+					await this.#sendMessage(session, { type: "data", id: pending.id, d: encodeB64u(part) }, live, lane);
 					if (!live()) return;
 				}
 			}
