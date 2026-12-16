@@ -18,6 +18,7 @@ const shimmed = new Map([
 	["components/plugins.tsx", "src/shims/plugins.tsx"],
 	["components/settings/settings-dialog.tsx", "src/shims/settings-dialog.tsx"],
 	["components/plugin-icon.tsx", "src/shims/plugin-icon.tsx"],
+	["components/setup-dialog.tsx", "src/shims/setup-dialog.tsx"],
 ].map(([from, to]) => [path.join(repo, from!), path.join(here, to!)]));
 
 const SHELL_MODULES = ["phone/src/main.ts", "phone/src/start.tsx", "phone/src/paired-app.tsx"];

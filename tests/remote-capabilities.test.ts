@@ -54,6 +54,9 @@ const chatInput = (input: unknown, chatId = T) => ({ chatId, input });
 const ALLOWED: Allowed[] = [
 	{ name: "create tutor", req: { method: "POST", path: "/api/chats", body: body({ kind: "tutor", title: "x", graphContext: { propositions: [] } }) }, url: "/api/chats", sent: { kind: "tutor" } },
 	{ name: "create tutor without body", req: { method: "POST", path: "/api/chats" }, url: "/api/chats", sent: { kind: "tutor" } },
+	{ name: "tutor settings", req: { method: "PUT", path: `/api/chats/${T}/settings`, body: body({ model: { provider: "anthropic", id: "claude-x" }, thinkingLevel: "high" }) }, url: `/api/chats/${T}/settings`, sent: { model: { provider: "anthropic", id: "claude-x" }, thinkingLevel: "high" } },
+	{ name: "tutor settings without level", req: { method: "PUT", path: `/api/chats/${T}/settings`, body: body({ model: { provider: "anthropic", id: "claude-x" } }) }, url: `/api/chats/${T}/settings`, sent: { model: { provider: "anthropic", id: "claude-x" } } },
+	{ name: "model catalog", req: { method: "GET", path: "/api/models" }, url: "/api/models" },
 	{ name: "list", req: { method: "GET", path: "/api/chats" }, url: "/api/chats" },
 	{ name: "record", req: { method: "GET", path: `/api/chats/${T}` }, url: `/api/chats/${T}` },
 	{ name: "stats", req: { method: "GET", path: `/api/chats/${T}?view=stats` }, url: `/api/chats/${T}?view=stats` },
@@ -118,10 +121,27 @@ describe("allowed routes", () => {
 
 describe("refusals", () => {
 	const bad = (input: unknown, extra: Record<string, unknown> = {}) => body({ chatId: T, input, ...extra });
+	const setting = (extra: Record<string, unknown> = {}) => body({ model: { provider: "p", id: "m" }, ...extra });
 	const REFUSED: [string, Omit<ReqMessage, "type" | "id">][] = [
 		["rename tutor", { method: "PUT", path: `/api/chats/${T}`, body: body({ title: "x" }) }],
 		["delete tutor", { method: "DELETE", path: `/api/chats/${T}?mode=delete-nodes` }],
-		["tutor settings", { method: "PUT", path: `/api/chats/${T}/settings`, body: body({}) }],
+		["tutor settings empty", { method: "PUT", path: `/api/chats/${T}/settings`, body: body({}) }],
+		["other chat settings", { method: "PUT", path: `/api/chats/${OTHER}/settings`, body: setting() }],
+		["tutor settings POST", { method: "POST", path: `/api/chats/${T}/settings`, body: setting() }],
+		["tutor settings DELETE", { method: "DELETE", path: `/api/chats/${T}/settings`, body: setting() }],
+		["tutor settings GET", { method: "GET", path: `/api/chats/${T}/settings` }],
+		["tutor settings query", { method: "PUT", path: `/api/chats/${T}/settings?x=1`, body: setting() }],
+		["tutor settings extra key", { method: "PUT", path: `/api/chats/${T}/settings`, body: setting({ tools: ["read"] }) }],
+		["tutor settings model extra key", { method: "PUT", path: `/api/chats/${T}/settings`, body: body({ model: { provider: "p", id: "m", baseUrl: "http://x" } }) }],
+		["tutor settings bad level", { method: "PUT", path: `/api/chats/${T}/settings`, body: setting({ thinkingLevel: "ultra" }) }],
+		["tutor settings null level", { method: "PUT", path: `/api/chats/${T}/settings`, body: setting({ thinkingLevel: null }) }],
+		["tutor settings no model", { method: "PUT", path: `/api/chats/${T}/settings`, body: body({ thinkingLevel: "low" }) }],
+		["tutor settings numeric id", { method: "PUT", path: `/api/chats/${T}/settings`, body: body({ model: { provider: "p", id: 1 } }) }],
+		["tutor settings empty id", { method: "PUT", path: `/api/chats/${T}/settings`, body: body({ model: { provider: "p", id: "" } }) }],
+		["tutor settings long id", { method: "PUT", path: `/api/chats/${T}/settings`, body: body({ model: { provider: "p", id: "m".repeat(257) } }) }],
+		["tutor settings no body", { method: "PUT", path: `/api/chats/${T}/settings` }],
+		["tutor settings sub path", { method: "PUT", path: `/api/chats/${T}/settings/x`, body: setting() }],
+		["models with query", { method: "GET", path: "/api/models?refresh=1" }],
 		["tutor markdown", { method: "GET", path: `/api/chats/${T}/markdown` }],
 		["other chat record", { method: "GET", path: `/api/chats/${OTHER}` }],
 		["other chat stream", { method: "GET", path: `/api/chats/${OTHER}/stream` }],
@@ -256,12 +276,39 @@ describe("stubs", () => {
 });
 
 describe("model catalog", () => {
-	it("reports the catalog as unavailable so the phone chat never opens model setup", async () => {
-		const { run, calls } = fixture();
+	it("keeps only the fields the phone picker and setup checks read", async () => {
+		const entry = { id: "m1", name: "M1", provider: "p", reasoning: true, input: ["text"], supportedLevels: ["low"], cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000, maxTokens: 10, baseUrl: "http://internal" };
+		const catalog = {
+			models: [entry, { id: 7 }, "x"],
+			defaults: { model: { provider: "p", id: "m1" } },
+			rolePins: { prober: null },
+			slots: { strong: { model: { provider: "p", id: "m1" }, thinkingLevel: "low", cacheRetention: "long" }, cheap: null, vision: { thinkingLevel: "low" }, extra: { model: { provider: "q", id: "z" } } },
+			providers: [{ id: "p", envVar: "P_API_KEY", keyPresent: true, catalogError: "boom" }, { id: "q", envVar: "", keyPresent: false }],
+			antigravityDiscoveryNeeded: true,
+			apiKey: "sk-secret",
+		};
+		const { run, proxied } = fixture((call) => (call.url.endsWith("/api/models") ? Response.json(catalog) : undefined));
 		const res = await run({ method: "GET", path: "/api/models" });
-		assert.equal(res.status, 503);
-		assert.deepEqual(await json(res), { error: "Models are chosen on the computer." });
-		assert.deepEqual(calls, []);
+		assert.equal(res.status, 200);
+		const { reasoning, maxTokens, baseUrl, ...kept } = entry;
+		void [reasoning, maxTokens, baseUrl];
+		assert.deepEqual(await json(res), {
+			models: [kept],
+			slots: { strong: { model: { provider: "p", id: "m1" } }, cheap: null, vision: null },
+			providers: [{ id: "p", keyPresent: true }, { id: "q", keyPresent: false }],
+			antigravityDiscoveryNeeded: true,
+		});
+		assert.equal(proxied().length, 1);
+		assert.equal(proxied()[0]!.method, "GET");
+	});
+
+	it("omits the antigravity flag unless the app sets it, and passes upstream errors through trimmed", async () => {
+		const quiet = fixture((call) => (call.url.endsWith("/api/models") ? Response.json({ models: [], slots: {}, providers: [] }) : undefined));
+		assert.deepEqual(await json(await quiet.run({ method: "GET", path: "/api/models" })), { models: [], slots: { strong: null, cheap: null, vision: null }, providers: [] });
+		const failing = fixture((call) => (call.url.endsWith("/api/models") ? Response.json({ error: "down", stack: "x" }, { status: 500 }) : undefined));
+		const res = await failing.run({ method: "GET", path: "/api/models" });
+		assert.equal(res.status, 500);
+		assert.deepEqual(await json(res), { error: "down" });
 	});
 });
 
