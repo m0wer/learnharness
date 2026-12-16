@@ -147,3 +147,36 @@ describe("settings HTTP and safe repair", () => {
 		assert.equal(resolveSourcePath(path.join(b, "notes.md")), path.join(b, "notes.md"));
 	});
 });
+
+describe("phone uploads folder", () => {
+	const uploads = path.join(data, "phone-uploads");
+	const received = path.join(uploads, "20261216-070809-0a1b2c3d", "slides.pdf");
+	beforeEach(async () => { await fs.rm(uploads, { recursive: true, force: true }); });
+	it("is added to the allowed folders once it exists, and not before the first upload", async () => {
+		await stored({ version: 1, agent: { fileAccess: { restricted: true, folders: [a] } } });
+		assert.deepEqual(fileAccessPolicy(), { restricted: true, folders: [a] });
+		await fs.mkdir(uploads, { recursive: true });
+		assert.deepEqual(fileAccessPolicy(), { restricted: true, folders: [a, uploads] });
+		await stored({ version: 1, agent: { fileAccess: { restricted: false, folders: [] } } });
+		assert.deepEqual(fileAccessPolicy(), { restricted: false, folders: [uploads] });
+	});
+	it("is not added when the settings cannot be read", async () => {
+		await fs.mkdir(uploads, { recursive: true });
+		await fs.writeFile(SETTINGS_FILE, '{"broken":');
+		const policy = fileAccessPolicy();
+		assert.deepEqual(policy.folders, []);
+		assert.equal(policy.restricted, true);
+		assert.match(policy.error ?? "", blocked);
+	});
+	it("lets restricted mode with no folders read an upload but nothing else in the data folder", async () => {
+		await stored({ version: 1, agent: { fileAccess: { restricted: true, folders: [] } } });
+		await fs.mkdir(path.dirname(received), { recursive: true });
+		await fs.writeFile(received, "synthetic slides\n");
+		await fs.writeFile(path.join(data, "sibling.txt"), "synthetic sibling\n");
+		await fs.writeFile(path.join(path.dirname(received), ".env"), "SYNTHETIC=1\n");
+		assert.equal(resolveSourcePath(received), received);
+		assert.throws(() => resolveSourcePath(path.join(data, "sibling.txt")), /allowed folders/);
+		assert.throws(() => resolveSourcePath(path.join(data, "settings.json")), /allowed folders/);
+		assert.throws(() => resolveSourcePath(path.join(path.dirname(received), ".env")), /protected location/);
+	});
+});

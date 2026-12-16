@@ -3,6 +3,7 @@ import { ChatInputError, parseChatInput, parseDismissInput, parseUserSteerInput 
 import { parseSideAskInput, parseSideOpenInput, SideChatInputError } from "../../core/side-chat.ts";
 import { BUILTIN_THEMES } from "../../core/themes.ts";
 import { decodeB64u, MAX_REQUEST_BODY_BYTES, utf8Decode, type ReqMessage } from "../../remote/protocol.ts";
+import { receiveUpload, uploadStatus, type UploadOptions, type UploadResult } from "./uploads.ts";
 
 export type RemoteResponse = {
 	status: number;
@@ -16,6 +17,7 @@ export type ExecuteOptions = {
 	secret: string;
 	fetchImpl?: typeof fetch;
 	body?: ReadableStream<Uint8Array>;
+	uploads?: UploadOptions;
 };
 
 export type RemoteExecutor = (request: ReqMessage, options: ExecuteOptions) => Promise<RemoteResponse>;
@@ -34,7 +36,7 @@ const CHAT_INPUT_TYPES = new Set(["text", "thinking", "answer", "continue", "ret
 const DISMISS_INPUT_TYPES = new Set(["dismiss", "dismiss-problem", "dismiss-plugin-question"]);
 const DENIED_ROOTS = new Set([
 	"activity", "antigravity", "chat", "chats", "claude-code", "custom-provider", "events", "graph", "jobs", "keys", "models",
-	"plugin-catalog", "plugins", "remote", "search", "settings", "stt", "subscriptions", "themes",
+	"phone", "plugin-catalog", "plugins", "remote", "search", "settings", "stt", "subscriptions", "themes",
 ]);
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const MODEL_FIELD_MAX = 256;
@@ -64,6 +66,7 @@ type Shape = { type: "raw" } | { type: "json"; project: (value: unknown) => unkn
 type Audio = { config: string; body: ReadableStream<Uint8Array> };
 type Plan =
 	| { kind: "reply"; status: number; json: unknown }
+	| { kind: "upload"; run: () => Promise<UploadResult> }
 	| { kind: "proxy"; method: string; target: string; body?: string; audio?: Audio; sse?: boolean; shape: Shape };
 
 const RAW: Shape = { type: "raw" };
@@ -447,7 +450,14 @@ async function planChat(ctx: Ctx, request: ReqMessage, segments: string[], query
 	throw refuse();
 }
 
-async function plan(ctx: Ctx, request: ReqMessage): Promise<Plan> {
+function planPhone(ctx: Ctx, request: ReqMessage, segments: string[], query: string, uploads: UploadOptions | undefined): Plan {
+	if (segments.length !== 3 || segments[2] !== "uploads") throw refuse();
+	if (request.method === "GET" && !query) return { kind: "upload", run: () => uploadStatus(uploads) };
+	if (request.method !== "POST") throw refuse();
+	return { kind: "upload", run: () => receiveUpload(query, ctx.body, ctx.signal, uploads) };
+}
+
+async function plan(ctx: Ctx, request: ReqMessage, uploads?: UploadOptions): Promise<Plan> {
 	const parsed = parseTarget(request.path, ctx.origin);
 	if (!parsed) throw notFound();
 	const { segments, query } = parsed;
@@ -461,6 +471,7 @@ async function plan(ctx: Ctx, request: ReqMessage): Promise<Plan> {
 		if (root === "keys") return proxy("GET", "/api/keys", keysShape);
 		return { kind: "reply", status: 200, json: STUBS[root] };
 	}
+	if (root === "phone") return planPhone(ctx, request, segments, query, uploads);
 	if (root === "stt") return planStt(ctx, request, segments, query);
 	if (root === "chats") return planChat(ctx, request, segments, query);
 	if (root === "chat") {
@@ -576,7 +587,11 @@ export const executeRemoteRequest: RemoteExecutor = async (request, options) => 
 	const ctx: Ctx = { origin: options.origin, secret: options.secret, signal: options.signal, fetchImpl: options.fetchImpl ?? defaultFetch, body: options.body };
 	const messageErrors = typeof request.path === "string" && request.path.startsWith("/api/stt/");
 	try {
-		const chosen = await plan(ctx, request);
+		const chosen = await plan(ctx, request, options.uploads);
+		if (chosen.kind === "upload") {
+			const result = await chosen.run();
+			return reply(result.status, result.json);
+		}
 		if (options.body && !(chosen.kind === "proxy" && chosen.audio)) {
 			void options.body.cancel().catch(() => undefined);
 			throw badRequest("This request takes no body.");
