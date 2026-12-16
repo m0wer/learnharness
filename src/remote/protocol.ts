@@ -210,6 +210,7 @@ const INVITE_PATTERN = /^[A-Za-z0-9_-]{22}$/;
 const PAIRING_PREFIX = "lh1.";
 const MAX_RELAY_URL_LENGTH = 256;
 const MAX_PAIRING_LENGTH = 1024;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 export type Pairing = {
 	relay: string;
@@ -231,7 +232,8 @@ function validateRelayUrl(relay: unknown): string {
 	} catch {
 		return fail("bad_pairing", "invalid relay url");
 	}
-	if (url.protocol !== "wss:" || !url.hostname || url.username || url.password || url.hash || url.search) {
+	const secure = url.protocol === "wss:" || (url.protocol === "ws:" && LOOPBACK_HOSTS.has(url.hostname));
+	if (!secure || !url.hostname || url.username || url.password || url.hash || url.search) {
 		fail("bad_pairing", "relay must be a plain wss:// url");
 	}
 	return relay;

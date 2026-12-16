@@ -1,0 +1,470 @@
+import { ChatInputError, parseChatInput, parseDismissInput, parseUserSteerInput } from "../../core/input-events.ts";
+import { BACKGROUND_MODEL_ROLES, MODEL_SLOTS } from "../../core/settings.ts";
+import { parseSideAskInput, parseSideOpenInput, SideChatInputError } from "../../core/side-chat.ts";
+import { BUILTIN_THEMES } from "../../core/themes.ts";
+import { decodeB64u, MAX_REQUEST_BODY_BYTES, utf8Decode, type ReqMessage } from "../../remote/protocol.ts";
+
+export type RemoteResponse = {
+	status: number;
+	contentType: string | null;
+	body: ReadableStream<Uint8Array> | null;
+};
+
+export type ExecuteOptions = {
+	signal: AbortSignal;
+	origin: string;
+	secret: string;
+	fetchImpl?: typeof fetch;
+};
+
+export type RemoteExecutor = (request: ReqMessage, options: ExecuteOptions) => Promise<RemoteResponse>;
+
+const DESKTOP_HEADER = "x-learnharness-desktop";
+const MAX_PROJECTED_BYTES = 32 * 1024 * 1024;
+const MAX_FRAME_BYTES = 64 * 1024;
+const TUTOR_CACHE_MS = 3000;
+const SEGMENT = /^[A-Za-z0-9_-]+$/;
+const ID = /^[A-Za-z0-9_-]{1,128}$/;
+const HEX64 = /^[a-f0-9]{64}$/;
+const ACCEPT = new Set(["application/json", "text/event-stream", "*/*"]);
+const EVENT_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+const ATTACHMENT_KEYS = ["images", "attachments", "files", "filePaths", "path", "paths", "model", "tools", "toolToggles", "settings"];
+const CHAT_INPUT_TYPES = new Set(["text", "thinking", "answer", "continue", "retry", "retry-question", "next", "plugin-question-answer", "plugin-problem-submission"]);
+const DISMISS_INPUT_TYPES = new Set(["dismiss", "dismiss-problem", "dismiss-plugin-question"]);
+const DENIED_ROOTS = new Set([
+	"activity", "antigravity", "chat", "chats", "claude-code", "custom-provider", "events", "graph", "jobs", "keys", "models",
+	"plugin-catalog", "plugins", "remote", "search", "settings", "stt", "subscriptions", "themes",
+]);
+const RECORD_KEYS = [
+	"id", "title", "kind", "createdAt", "updatedAt", "messages", "settings", "turns", "pricing", "turnInFlight", "turnError", "compacting",
+	"pluginQuestionAvailability", "pluginProblemAvailability",
+];
+const SUMMARY_KEYS = ["id", "title", "createdAt", "updatedAt", "kind", "messageCount", "phase", "pendingQuestion", "pendingProblem", "settings", "busy", "compacting"];
+
+class Reply extends Error {
+	status: number;
+	json: unknown;
+	constructor(status: number, json: unknown) {
+		super(String(status));
+		this.status = status;
+		this.json = json;
+	}
+}
+
+const refuse = () => new Reply(403, { error: "Not available on the phone." });
+const notFound = () => new Reply(404, { error: "Not found." });
+const badRequest = (message: string) => new Reply(400, { error: message });
+
+type Shape = { type: "raw" } | { type: "json"; project: (value: unknown) => unknown } | { type: "events"; chatId: string };
+type Plan =
+	| { kind: "reply"; status: number; json: unknown }
+	| { kind: "proxy"; method: string; target: string; body?: string; sse?: boolean; shape: Shape };
+
+const RAW: Shape = { type: "raw" };
+
+const STUBS: Record<string, unknown> = {
+	themes: { themes: BUILTIN_THEMES },
+	plugins: { plugins: [], directory: "", conflicts: [], communityEnabled: false, catalogUninstallableIds: [] },
+	subscriptions: {
+		chatgpt: { available: false, pending: false, allowBackgroundUse: false, activeId: null, accounts: [], error: null },
+		native: [],
+	},
+	settings: { settings: null, dictationEngine: null },
+	models: {
+		models: [],
+		defaults: null,
+		rolePins: Object.fromEntries(BACKGROUND_MODEL_ROLES.map((role) => [role, null])),
+		slots: Object.fromEntries(MODEL_SLOTS.map((slot) => [slot, null])),
+		providers: [],
+	},
+};
+
+function isObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function pick(value: unknown, keys: readonly string[]): Record<string, unknown> {
+	const source = isObject(value) ? value : {};
+	return Object.fromEntries(keys.filter((key) => key in source).map((key) => [key, source[key]]));
+}
+
+function parseTarget(path: unknown, origin: string): { segments: string[]; query: string } | null {
+	if (typeof path !== "string" || !path.startsWith("/api/") || /[#\\%\u0000-\u0020\u007f]/.test(path)) return null;
+	const mark = path.indexOf("?");
+	const rawPath = mark < 0 ? path : path.slice(0, mark);
+	const query = mark < 0 ? "" : path.slice(mark + 1);
+	if (!/^[A-Za-z0-9_=&-]*$/.test(query)) return null;
+	let url: URL;
+	try {
+		url = new URL(path, origin);
+	} catch {
+		return null;
+	}
+	if (url.origin !== new URL(origin).origin || url.pathname !== rawPath) return null;
+	const segments = rawPath.slice(1).split("/");
+	return segments.every((segment) => SEGMENT.test(segment)) ? { segments, query } : null;
+}
+
+function jsonBody(text: string | undefined): unknown {
+	if (text === undefined) throw badRequest("A JSON body is required.");
+	try {
+		return JSON.parse(text);
+	} catch {
+		throw badRequest("The body is not valid JSON.");
+	}
+}
+
+function bodyText(request: ReqMessage): string | undefined {
+	if (request.body === undefined) return undefined;
+	try {
+		const bytes = decodeB64u(request.body);
+		if (bytes.length > MAX_REQUEST_BODY_BYTES) throw badRequest("The body is too large.");
+		return utf8Decode(bytes);
+	} catch (error) {
+		if (error instanceof Reply) throw error;
+		throw badRequest("The body is not valid.");
+	}
+}
+
+function noBody(request: ReqMessage): void {
+	if (request.body !== undefined && request.body !== "") throw badRequest("This request takes no body.");
+}
+
+function rejectAttachments(value: Record<string, unknown>): void {
+	if (ATTACHMENT_KEYS.some((key) => key in value)) throw refuse();
+}
+
+function validated<T>(parse: () => T): T {
+	try {
+		return parse();
+	} catch (error) {
+		if (error instanceof ChatInputError || error instanceof SideChatInputError) throw badRequest(error.message);
+		throw error;
+	}
+}
+
+function upstreamTarget(segments: string[], query = ""): string {
+	return `/${segments.join("/")}${query ? `?${query}` : ""}`;
+}
+
+const tutorCaches = new WeakMap<typeof fetch, Map<string, { at: number; id: Promise<string | null> }>>();
+
+type Ctx = { origin: string; secret: string; signal: AbortSignal; fetchImpl: typeof fetch };
+
+function upstream(ctx: Ctx, method: string, target: string, extra: { body?: string; accept?: string; lastEventId?: string } = {}): Promise<Response> {
+	const headers: Record<string, string> = { [DESKTOP_HEADER]: ctx.secret };
+	if (extra.body !== undefined) headers["content-type"] = "application/json";
+	if (extra.accept) headers.accept = extra.accept;
+	if (extra.lastEventId) headers["last-event-id"] = extra.lastEventId;
+	return ctx.fetchImpl(ctx.origin + target, { method, headers, body: extra.body, redirect: "manual", signal: ctx.signal });
+}
+
+async function lookupTutor(ctx: Ctx): Promise<string | null> {
+	try {
+		const response = await upstream(ctx, "GET", "/api/chats", { accept: "application/json" });
+		if (!response.ok) {
+			await response.body?.cancel();
+			return null;
+		}
+		const list = (await response.json()) as { chats?: unknown };
+		const tutor = Array.isArray(list.chats) ? list.chats.find((chat) => isObject(chat) && chat.kind === "tutor") : undefined;
+		return isObject(tutor) && typeof tutor.id === "string" && ID.test(tutor.id) ? tutor.id : null;
+	} catch {
+		ctx.signal.throwIfAborted();
+		return null;
+	}
+}
+
+function tutorId(ctx: Ctx): Promise<string | null> {
+	let byOrigin = tutorCaches.get(ctx.fetchImpl);
+	if (!byOrigin) tutorCaches.set(ctx.fetchImpl, (byOrigin = new Map()));
+	const cached = byOrigin.get(ctx.origin);
+	if (cached && Date.now() - cached.at < TUTOR_CACHE_MS) return cached.id;
+	const entry = { at: Date.now(), id: lookupTutor(ctx) };
+	byOrigin.set(ctx.origin, entry);
+	void entry.id.then((id) => {
+		if (id === null && byOrigin.get(ctx.origin) === entry) byOrigin.delete(ctx.origin);
+	}, () => {
+		if (byOrigin.get(ctx.origin) === entry) byOrigin.delete(ctx.origin);
+	});
+	return entry.id;
+}
+
+function forgetTutor(ctx: Ctx): void {
+	tutorCaches.get(ctx.fetchImpl)?.delete(ctx.origin);
+}
+
+function project(keys: readonly string[]): Shape {
+	return { type: "json", project: (value) => pick(value, keys) };
+}
+
+const createdChat: Shape = {
+	type: "json",
+	project: (value) => {
+		const chat = pick(value, ["id", "title"]);
+		if (typeof chat.id !== "string" || !ID.test(chat.id) || typeof chat.title !== "string") throw new Reply(502, { error: "Unexpected reply from the app." });
+		return chat;
+	},
+};
+
+function chatListShape(): Shape {
+	return {
+		type: "json",
+		project: (value) => {
+			const chats = isObject(value) && Array.isArray(value.chats) ? value.chats : [];
+			const tutor = chats.find((chat) => isObject(chat) && chat.kind === "tutor");
+			return { chats: tutor === undefined ? [] : [pick(tutor, SUMMARY_KEYS)] };
+		},
+	};
+}
+
+function activityShape(chatId: string): Shape {
+	return {
+		type: "json",
+		project: (value) => {
+			const jobs = isObject(value) && Array.isArray(value.jobs) ? value.jobs : [];
+			return { jobs: jobs.filter((job) => isObject(job) && job.chatId === chatId), pluginWorkers: [], extractions: [], graphRevision: 0 };
+		},
+	};
+}
+
+function proxy(method: string, target: string, shape: Shape = RAW, extra: { body?: unknown; sse?: boolean } = {}): Plan {
+	return { kind: "proxy", method, target, shape, ...(extra.body !== undefined ? { body: JSON.stringify(extra.body) } : {}), ...(extra.sse ? { sse: true } : {}) };
+}
+
+function chatInputBody(request: ReqMessage, chatId: string): { chatId: string; input: unknown } {
+	const body = jsonBody(bodyText(request));
+	if (!isObject(body) || Object.keys(body).some((key) => key !== "chatId" && key !== "input")) throw badRequest("Unexpected body.");
+	if (body.chatId !== chatId) throw refuse();
+	if (!isObject(body.input)) throw badRequest("input must be an object.");
+	const type = body.input.type;
+	if (typeof type !== "string" || !CHAT_INPUT_TYPES.has(type)) throw refuse();
+	rejectAttachments(body.input);
+	if (isObject(body.input.answer)) rejectAttachments(body.input.answer);
+	return { chatId, input: validated(() => parseChatInput(body.input)) };
+}
+
+function inputOnlyBody(request: ReqMessage, types: Set<string>, parse: (input: unknown) => unknown): { input: unknown } {
+	const body = jsonBody(bodyText(request));
+	if (!isObject(body) || Object.keys(body).some((key) => key !== "input") || !isObject(body.input)) throw badRequest("Unexpected body.");
+	if (typeof body.input.type !== "string" || !types.has(body.input.type)) throw refuse();
+	rejectAttachments(body.input);
+	if (isObject(body.input.answer)) rejectAttachments(body.input.answer);
+	return { input: validated(() => parse(body.input)) };
+}
+
+function artifactUiBody(request: ReqMessage): { input: { messageId: string; inverted: boolean } } {
+	const body = jsonBody(bodyText(request));
+	const input = isObject(body) ? body.input : undefined;
+	if (!isObject(body) || Object.keys(body).length !== 1 || !isObject(input) || Object.keys(input).length !== 2) throw badRequest("Unexpected body.");
+	if (typeof input.messageId !== "string" || !input.messageId || input.messageId.length > 256 || typeof input.inverted !== "boolean") throw badRequest("Unexpected body.");
+	return { input: { messageId: input.messageId, inverted: input.inverted } };
+}
+
+async function planChat(ctx: Ctx, request: ReqMessage, segments: string[], query: string): Promise<Plan> {
+	const { method } = request;
+	if (segments.length === 2) {
+		if (query) throw refuse();
+		if (method === "GET") return proxy("GET", "/api/chats", chatListShape());
+		if (method !== "POST") throw refuse();
+		const body = bodyText(request);
+		if (body !== undefined) {
+			const parsed = jsonBody(body);
+			if (isObject(parsed) && parsed.kind !== undefined && parsed.kind !== "tutor") throw refuse();
+		}
+		return proxy("POST", "/api/chats", createdChat, { body: { kind: "tutor" } });
+	}
+	const id = segments[2]!;
+	const tutor = await tutorId(ctx);
+	if (tutor === null || id !== tutor) throw refuse();
+	const rest = segments.slice(3);
+	const target = (suffix = "") => upstreamTarget(segments, suffix);
+	if (rest.length === 0) {
+		if (method !== "GET") throw refuse();
+		if (query === "") return proxy("GET", target(), project(RECORD_KEYS));
+		if (query === "view=stats") return proxy("GET", target("view=stats"), project(["turns", "pricing"]));
+		throw refuse();
+	}
+	if (query) throw refuse();
+	const [name, a, b] = rest;
+	if (rest.length === 1 && name === "stream" && method === "GET") return proxy("GET", target(), RAW, { sse: true });
+	if (rest.length === 2 && name === "images" && method === "GET" && HEX64.test(a!)) return proxy("GET", target());
+	if (rest.length === 1 && method === "POST") {
+		if (name === "steer") {
+			return proxy("POST", target(), RAW, { body: inputOnlyBody(request, new Set(["steer"]), parseUserSteerInput) });
+		}
+		if (name === "dismiss") {
+			return proxy("POST", target(), RAW, { body: inputOnlyBody(request, DISMISS_INPUT_TYPES, parseDismissInput) });
+		}
+		if (name === "artifact-ui") return proxy("POST", target(), RAW, { body: artifactUiBody(request) });
+	}
+	if (name === "side-chats") {
+		if (rest.length === 1 && method === "GET") return proxy("GET", target());
+		if (rest.length === 1 && method === "POST") {
+			const ask = validated(() => parseSideAskInput(jsonBody(bodyText(request))));
+			return proxy("POST", target(), RAW, { body: ask });
+		}
+		if (rest.length === 2 && ID.test(a!) && method === "GET") return proxy("GET", target());
+		if (rest.length === 2 && ID.test(a!) && method === "PUT") {
+			const open = validated(() => parseSideOpenInput(jsonBody(bodyText(request))));
+			return proxy("PATCH", target(), RAW, { body: { open } });
+		}
+		if (rest.length === 3 && ID.test(a!) && b === "stop" && method === "POST") {
+			noBody(request);
+			return proxy("POST", target());
+		}
+	}
+	throw refuse();
+}
+
+async function plan(ctx: Ctx, request: ReqMessage): Promise<Plan> {
+	const parsed = parseTarget(request.path, ctx.origin);
+	if (!parsed) throw notFound();
+	const { segments, query } = parsed;
+	const { method } = request;
+	const root = segments[1]!;
+	if (!DENIED_ROOTS.has(root)) throw notFound();
+	if (root in STUBS) {
+		if (method !== "GET" || segments.length !== 2 || query) throw refuse();
+		return { kind: "reply", status: 200, json: STUBS[root] };
+	}
+	if (root === "chats") return planChat(ctx, request, segments, query);
+	if (root === "chat") {
+		if (segments.length !== 2 || query || method !== "POST") throw refuse();
+		const tutor = await tutorId(ctx);
+		if (tutor === null) throw refuse();
+		return proxy("POST", "/api/chat", RAW, { body: chatInputBody(request, tutor) });
+	}
+	const tutor = await tutorId(ctx);
+	if (tutor === null) throw refuse();
+	if (root === "jobs" && segments.length === 2 && method === "GET" && query === `chatId=${tutor}`) return proxy("GET", `/api/jobs?${query}`);
+	if (root === "events" && segments.length === 2 && !query && method === "GET") {
+		return { kind: "proxy", method: "GET", target: "/api/events", sse: true, shape: { type: "events", chatId: tutor } };
+	}
+	if (root === "activity" && !query) {
+		if (segments.length === 2 && method === "GET") return proxy("GET", "/api/activity", activityShape(tutor));
+		if (segments.length === 3 && segments[2] === "abort" && method === "POST") {
+			const body = jsonBody(bodyText(request));
+			if (!isObject(body) || Object.keys(body).length !== 2 || body.kind !== "turn" || body.id !== tutor) throw refuse();
+			return proxy("POST", "/api/activity/abort", RAW, { body: { kind: "turn", id: tutor } });
+		}
+	}
+	throw refuse();
+}
+
+function reply(status: number, json: unknown): RemoteResponse {
+	return { status, contentType: "application/json", body: new Response(JSON.stringify(json)).body };
+}
+
+async function readBounded(body: ReadableStream<Uint8Array> | null): Promise<string> {
+	if (!body) return "";
+	const reader = body.getReader();
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		size += value.length;
+		if (size > MAX_PROJECTED_BYTES) {
+			await reader.cancel();
+			throw new Reply(502, { error: "The reply from the app was too large." });
+		}
+		chunks.push(value);
+	}
+	return utf8Decode(Buffer.concat(chunks));
+}
+
+async function projectJson(response: Response, shape: Extract<Shape, { type: "json" }>): Promise<RemoteResponse> {
+	const text = await readBounded(response.body);
+	let value: unknown;
+	try {
+		value = JSON.parse(text);
+	} catch {
+		throw new Reply(502, { error: "Unexpected reply from the app." });
+	}
+	if (!response.ok) return reply(response.status, pick(value, ["error", "code"]));
+	return reply(response.status, shape.project(value));
+}
+
+function eventFrame(chatId: string, frame: string): string | null {
+	let name = "";
+	const data: string[] = [];
+	for (const line of frame.split("\n")) {
+		if (line.startsWith("event:")) name = line.slice(6).trim();
+		else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+	}
+	let payload: unknown;
+	try {
+		payload = JSON.parse(data.join("\n"));
+	} catch {
+		return null;
+	}
+	if (!isObject(payload)) return null;
+	let out: Record<string, unknown>;
+	if (name === "turn-started" || name === "turn-settled" || name === "record-changed" || name === "side-chats-changed") {
+		if (payload.chatId !== chatId) return null;
+		out = { chatId };
+	} else if (name === "compaction-changed") {
+		if (payload.chatId !== chatId || typeof payload.running !== "boolean") return null;
+		out = { chatId, running: payload.running };
+	} else if (name === "jobs-changed") {
+		if (payload.chatId !== undefined && payload.chatId !== chatId) return null;
+		out = payload.chatId === undefined ? {} : { chatId };
+	} else {
+		return null;
+	}
+	return `event: ${name}\ndata: ${JSON.stringify(out)}\n\n`;
+}
+
+function filterEvents(body: ReadableStream<Uint8Array>, chatId: string): ReadableStream<Uint8Array> {
+	const decoder = new TextDecoder();
+	const encoder = new TextEncoder();
+	let pending = "";
+	return body.pipeThrough(
+		new TransformStream<Uint8Array, Uint8Array>({
+			transform(chunk, controller) {
+				pending += decoder.decode(chunk, { stream: true }).replace(/\r\n?/g, "\n");
+				for (let end = pending.indexOf("\n\n"); end >= 0; end = pending.indexOf("\n\n")) {
+					const frame = pending.slice(0, end);
+					pending = pending.slice(end + 2);
+					const out = frame === ": ping" ? ": ping\n\n" : frame.startsWith(":") ? null : eventFrame(chatId, frame);
+					if (out) controller.enqueue(encoder.encode(out));
+				}
+				if (pending.length > MAX_FRAME_BYTES) controller.error(new Error("Event frame too large"));
+			},
+		}),
+	);
+}
+
+const defaultFetch: typeof fetch = (input, init) => fetch(input, init);
+
+export const executeRemoteRequest: RemoteExecutor = async (request, options) => {
+	const ctx: Ctx = { origin: options.origin, secret: options.secret, signal: options.signal, fetchImpl: options.fetchImpl ?? defaultFetch };
+	try {
+		const chosen = await plan(ctx, request);
+		if (chosen.kind === "reply") return reply(chosen.status, chosen.json);
+		const accept = request.headers?.accept;
+		const lastEventId = request.headers?.["last-event-id"];
+		const response = await upstream(ctx, chosen.method, chosen.target, {
+			body: chosen.body,
+			accept: accept !== undefined && ACCEPT.has(accept) ? accept : undefined,
+			lastEventId: chosen.sse && lastEventId !== undefined && EVENT_ID.test(lastEventId) ? lastEventId : undefined,
+		});
+		if (response.status >= 300 && response.status < 400) {
+			await response.body?.cancel();
+			return reply(502, { error: "Unexpected reply from the app." });
+		}
+		if (chosen.target === "/api/chats" && chosen.method === "POST") forgetTutor(ctx);
+		const contentType = response.headers.get("content-type");
+		if (chosen.shape.type === "json") return await projectJson(response, chosen.shape);
+		if (chosen.shape.type === "events") {
+			if (!response.ok || !response.body) return reply(response.status, { error: "Events are unavailable." });
+			return { status: response.status, contentType, body: filterEvents(response.body, chosen.shape.chatId) };
+		}
+		return { status: response.status, contentType, body: response.body };
+	} catch (error) {
+		if (error instanceof Reply) return reply(error.status, error.json);
+		options.signal.throwIfAborted();
+		return reply(502, { error: "The app could not be reached." });
+	}
+};

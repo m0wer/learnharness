@@ -9,5 +9,7 @@ export async function register() {
 		const { initializePlugins } = await import("./src/server/plugins.ts");
 		try { await initializePlugins(); }
 		catch (error) { console.error("[plugins] Initialization failed; plugin management will report the error:", error); }
+		const { startRemoteAccess } = await import("./src/server/remote/access.ts");
+		await startRemoteAccess();
 	}
 }
