@@ -4,12 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, it, mock } from "node:test";
 import WebSocket from "ws";
-import { PhoneConnection, type ConnectionStatus } from "../phone/src/remote/connection.ts";
+import { PhoneConnection, type ConnectionStatus, type PhoneConnectionOptions } from "../phone/src/remote/connection.ts";
 import { memoryIdentityStore, type PhoneIdentity } from "../phone/src/remote/identity.ts";
 import { PairingError, pairDevice, takePairingFromLocation, type PairingErrorCode } from "../phone/src/remote/pairing.ts";
 import {
 	API_COMPAT,
 	MAX_REQUEST_BODY_BYTES,
+	MAX_STREAMED_REQUEST_BYTES,
 	PROTOCOL,
 	decodeB64u,
 	decodePairing,
@@ -22,7 +23,7 @@ import {
 	randomBytes,
 	signBrokerProof,
 } from "../src/remote/protocol.ts";
-import { createRelay, type Relay } from "../relay/server.ts";
+import { createRelay, type Relay, type RelayOptions } from "../relay/server.ts";
 import type { RemoteExecutor } from "../src/server/remote/capabilities.ts";
 import { RemoteStore, type RemoteRecord } from "../src/server/remote/store.ts";
 
@@ -103,12 +104,14 @@ after(async () => {
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
-async function fixture(options: { inviteMs?: number } = {}) {
+async function fixture(options: { inviteMs?: number; relay?: RelayOptions } = {}) {
 	setRestricted(true);
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lh-phone-connection-"));
 	dirs.push(dir);
 	const file = path.join(dir, "remote-access.json");
 	const calls: Call[] = [];
+	const uploads: Uint8Array[] = [];
+	const progress = { bytes: 0 };
 	const executor: RemoteExecutor = async (request, executeOptions) => {
 		const aborted = new Promise<void>((resolve) => executeOptions.signal.addEventListener("abort", () => resolve(), { once: true }));
 		calls.push({ request, aborted });
@@ -148,11 +151,26 @@ async function fixture(options: { inviteMs?: number } = {}) {
 		if (request.path === "/stall") {
 			await new Promise((_, reject) => executeOptions.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
 		}
+		if (request.path === "/upload") {
+			const reader = executeOptions.body?.getReader();
+			if (!reader) throw new Error("no body");
+			const parts: Uint8Array[] = [];
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				parts.push(value);
+				progress.bytes += value.length;
+			}
+			const bytes = Buffer.concat(parts);
+			uploads.push(new Uint8Array(bytes));
+			return { status: 200, contentType: "text/plain", body: new Response(String(bytes.length)).body };
+		}
+		if (request.path === "/upload-early") return { status: 200, contentType: "text/plain", body: new Response("early").body };
 		if (request.path === "/echo") return { status: 200, contentType: "application/octet-stream", body: new Response(decodeB64u(request.body ?? "")).body };
 		if (request.path === "/ok") return { status: 200, contentType: "application/json", body: new Response('{"ok":true}').body };
 		return { status: 404, contentType: "application/json", body: new Response("{}").body };
 	};
-	const state = { relay: await createRelay({ port: 0, host: "127.0.0.1" }) };
+	const state = { relay: await createRelay({ port: 0, host: "127.0.0.1", ...options.relay }) };
 	const store = new RemoteStore(file);
 	await store.create({ enabled: true, relayUrl: `ws://127.0.0.1:${state.relay.port}/ws`, appUrl: "http://localhost:3000/" });
 	const access = new RemoteAccess({ store, executor, backoff: { minMs: 20, maxMs: 60 }, inviteMs: options.inviteMs });
@@ -161,6 +179,8 @@ async function fixture(options: { inviteMs?: number } = {}) {
 	const fx = {
 		state,
 		calls,
+		uploads,
+		progress,
 		access,
 		connections,
 		get relay(): Relay {
@@ -178,9 +198,9 @@ async function fixture(options: { inviteMs?: number } = {}) {
 			const identity = await pairDevice(await fx.bundle(), name, { store });
 			return { identity, store };
 		},
-		async connect(name?: string) {
+		async connect(name?: string, extra: PhoneConnectionOptions = {}) {
 			const { identity, store } = await fx.pair(name);
-			const connection = new PhoneConnection(identity, { store });
+			const connection = new PhoneConnection(identity, { store, ...extra });
 			connections.push(connection);
 			connection.start();
 			await reach(connection, "online");
@@ -317,7 +337,7 @@ describe("phone connection", () => {
 			const body = randomBytes(MAX_REQUEST_BODY_BYTES);
 			const response = await connection.request({ method: "POST", path: "/echo", headers: { "content-type": "application/octet-stream" }, body });
 			assert.deepEqual((await readAll(response.body)).bytes, body);
-			await assert.rejects(connection.request({ method: "POST", path: "/echo", body: new Uint8Array(MAX_REQUEST_BODY_BYTES + 1) }), TypeError);
+			await assert.rejects(connection.request({ method: "POST", path: "/echo", body: new Uint8Array(MAX_STREAMED_REQUEST_BYTES + 1) }), TypeError);
 			await assert.rejects(connection.request({ method: "PATCH" as "PUT", path: "/echo" }), TypeError);
 			await assert.rejects(connection.request({ method: "GET", path: "//evil" }), TypeError);
 			assert.equal(fx.calls.length, 1);
@@ -483,6 +503,260 @@ describe("phone connection", () => {
 			assert.equal(fx.calls.length, 9);
 			for (const controller of controllers) controller.abort();
 			for (const response of first) await response.body.cancel().catch(() => {});
+		});
+	});
+});
+
+type Fast = { burst: number; perSecond: number };
+const FAST: Fast = { burst: 1_000_000, perSecond: 1_000_000 };
+const UNLIMITED_RELAY = { deviceMessagesPerMinute: 1_000_000, hostMessagesPerMinute: 1_000_000 };
+
+type LiveBody = { stream: ReadableStream<Uint8Array>; push(bytes: Uint8Array): void; end(): void; cancelled: () => boolean };
+
+function liveBody(): LiveBody {
+	let controller!: ReadableStreamDefaultController<Uint8Array>;
+	let cancelled = false;
+	const stream = new ReadableStream<Uint8Array>({
+		start: (c) => {
+			controller = c;
+		},
+		cancel: () => {
+			cancelled = true;
+		},
+	});
+	return { stream, push: (bytes) => controller.enqueue(bytes), end: () => controller.close(), cancelled: () => cancelled };
+}
+
+function outcome(promise: Promise<unknown>): Promise<unknown> {
+	return promise.then(
+		() => "resolved",
+		(error: unknown) => error,
+	);
+}
+
+describe("phone connection streamed uploads", () => {
+	it("sends a large array in order and keeps small bodies inline", async () => {
+		await withFixture({}, async (fx) => {
+			const { connection } = await fx.connect();
+			const body = randomBytes(MAX_REQUEST_BODY_BYTES * 2 + 5);
+			const response = await connection.request({ method: "POST", path: "/upload", body });
+			assert.equal(text((await readAll(response.body)).bytes), String(body.length));
+			assert.deepEqual(fx.uploads[0], body);
+			assert.equal(fx.calls[0]?.request.stream, true);
+			assert.equal(fx.calls[0]?.request.body, undefined);
+			const small = await connection.request({ method: "POST", path: "/echo", body: new Uint8Array(MAX_REQUEST_BODY_BYTES) });
+			await readAll(small.body);
+			assert.equal(fx.calls[1]?.request.stream, undefined);
+			assert.equal(typeof fx.calls[1]?.request.body, "string");
+		});
+	});
+
+	it("uploads a stream while it is still being produced and splits big chunks", async () => {
+		await withFixture({}, async (fx) => {
+			const { connection } = await fx.connect();
+			const live = liveBody();
+			const pending = connection.request({ method: "PUT", path: "/upload", headers: { "x-dictation-config": "{}" }, body: live.stream });
+			live.push(chunkBytes(1000, 1));
+			await until(() => fx.progress.bytes === 1000);
+			live.push(chunkBytes(70_000, 2));
+			live.push(new Uint8Array(0));
+			live.push(chunkBytes(7, 3));
+			await until(() => fx.progress.bytes === 71_007);
+			live.end();
+			const response = await pending;
+			assert.equal(text((await readAll(response.body)).bytes), "71007");
+			assert.deepEqual(fx.uploads[0], new Uint8Array(Buffer.concat([chunkBytes(1000, 1), chunkBytes(70_000, 2), chunkBytes(7, 3)])));
+			assert.deepEqual(fx.calls[0]?.request.headers, { "x-dictation-config": "{}" });
+			assert.equal(fx.calls[0]?.request.method, "PUT");
+		});
+	});
+
+	it("rejects bad stream requests locally and releases the stream", async () => {
+		await withFixture({}, async (fx) => {
+			const { connection } = await fx.connect();
+			const live = liveBody();
+			await assert.rejects(connection.request({ method: "GET", path: "/upload", body: live.stream }), TypeError);
+			await assert.rejects(connection.request({ method: "DELETE", path: "/upload", body: live.stream }), TypeError);
+			assert.equal(live.stream.locked, false);
+			const locked = liveBody();
+			locked.stream.getReader();
+			await assert.rejects(connection.request({ method: "POST", path: "/upload", body: locked.stream }), TypeError);
+			const aborted = new AbortController();
+			aborted.abort();
+			const early = liveBody();
+			await assert.rejects(connection.request({ method: "POST", path: "/upload", body: early.stream }, aborted.signal), (error: unknown) => (error as Error).name === "AbortError");
+			assert.equal(early.cancelled(), true);
+			assert.equal(fx.calls.length, 0);
+		});
+	});
+
+	it("stops reading the body when the response ends before the upload does", async () => {
+		await withFixture({}, async (fx) => {
+			const { connection } = await fx.connect();
+			const live = liveBody();
+			const response = await connection.request({ method: "POST", path: "/upload-early", body: live.stream });
+			assert.equal(text((await readAll(response.body)).bytes), "early");
+			await until(() => live.cancelled());
+			const next = await connection.request({ method: "GET", path: "/ok" });
+			assert.equal(text((await readAll(next.body)).bytes), '{"ok":true}');
+		});
+	});
+
+	it("cancels the body reader and the host request on abort mid-upload", async () => {
+		await withFixture({}, async (fx) => {
+			const { connection } = await fx.connect();
+			const live = liveBody();
+			const controller = new AbortController();
+			const result = outcome(connection.request({ method: "POST", path: "/upload", body: live.stream }, controller.signal));
+			live.push(chunkBytes(500, 1));
+			await until(() => fx.progress.bytes === 500);
+			controller.abort();
+			assert.equal(((await result) as Error).name, "AbortError");
+			assert.equal(live.cancelled(), true);
+			await Promise.race([fx.calls[0]?.aborted, sleep(3000).then(() => assert.fail("host did not see the cancel"))]);
+			const next = await connection.request({ method: "GET", path: "/ok" });
+			await readAll(next.body);
+		});
+	});
+
+	it("cancels the body reader and rejects when the session drops", async () => {
+		await withFixture({}, async (fx) => {
+			const { connection } = await fx.connect();
+			const live = liveBody();
+			const result = outcome(connection.request({ method: "POST", path: "/upload", body: live.stream }));
+			live.push(chunkBytes(500, 1));
+			await until(() => fx.progress.bytes === 500);
+			await fx.access.stop();
+			await reach(connection, "host-offline");
+			assert.ok((await result) instanceof TypeError);
+			assert.equal(live.cancelled(), true);
+		});
+	});
+
+	it("aborts a stream that passes the 20 MiB cap and tells the host", async () => {
+		await withFixture({ relay: UNLIMITED_RELAY }, async (fx) => {
+			const { connection } = await fx.connect("Phone", { pacing: FAST });
+			const live = liveBody();
+			const result = outcome(connection.request({ method: "POST", path: "/upload", body: live.stream }));
+			const chunk = new Uint8Array(64 * 1024);
+			const chunks = Math.floor(MAX_STREAMED_REQUEST_BYTES / chunk.length);
+			for (let index = 0; index < chunks; index++) {
+				live.push(chunk);
+				if (index % 40 === 0) await sleep(2);
+			}
+			await until(() => fx.progress.bytes === MAX_STREAMED_REQUEST_BYTES, 15_000);
+			assert.equal(live.cancelled(), false);
+			live.push(new Uint8Array(1));
+			const error = await result;
+			assert.ok(error instanceof TypeError);
+			assert.match((error as TypeError).message, /too large/);
+			assert.equal(live.cancelled(), true);
+			await Promise.race([fx.calls[0]?.aborted, sleep(3000).then(() => assert.fail("host did not see the cancel"))]);
+			assert.equal(fx.uploads.length, 0);
+		});
+	});
+});
+
+describe("phone connection outbound pacing", () => {
+	function fakeClock() {
+		const state = { now: 1_000_000, nextHandle: 0 };
+		const timers = new Map<number, { at: number; callback: () => void }>();
+		return {
+			state,
+			timers,
+			pacing: {
+				now: () => state.now,
+				setTimer: (callback: () => void, ms: number) => {
+					const handle = ++state.nextHandle;
+					timers.set(handle, { at: state.now + ms, callback });
+					return handle;
+				},
+				clearTimer: (handle: unknown) => {
+					timers.delete(handle as number);
+				},
+			},
+			async drive(done: () => boolean): Promise<void> {
+				const end = Date.now() + 60_000;
+				while (!done()) {
+					if (Date.now() > end) assert.fail("paced upload did not finish");
+					const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+					if (!next) {
+						await sleep(1);
+						continue;
+					}
+					timers.delete(next[0]);
+					state.now = Math.max(state.now, next[1].at);
+					next[1].callback();
+					await sleep(0);
+				}
+			},
+		};
+	}
+
+	function recordingSocket(clock: { state: { now: number } }, sent: { at: number; c: number }[], gate: { on: boolean }): typeof globalThis.WebSocket {
+		return class extends WebSocket {
+			send(data: string): void {
+				if (gate.on) {
+					const frame = JSON.parse(data) as { t?: string; body?: string };
+					const body = frame.t === "msg" && frame.body ? (JSON.parse(frame.body) as { k?: string; c?: number }) : null;
+					if (body?.k === "rec") sent.push({ at: clock.state.now, c: body.c as number });
+				}
+				super.send(data);
+			}
+		} as unknown as typeof globalThis.WebSocket;
+	}
+
+	it("keeps any 60 second window at 260 app records or fewer during a large upload, in counter order", async () => {
+		await withFixture({ relay: UNLIMITED_RELAY }, async (fx) => {
+			const clock = fakeClock();
+			const sent: { at: number; c: number }[] = [];
+			const gate = { on: false };
+			const { connection } = await fx.connect("Phone", { pacing: clock.pacing, WebSocketImpl: recordingSocket(clock, sent, gate) });
+			gate.on = true;
+			const total = 12 * 1024 * 1024;
+			const live = liveBody();
+			const result = outcome(connection.request({ method: "POST", path: "/upload", body: live.stream }));
+			const chunk = new Uint8Array(MAX_REQUEST_BODY_BYTES);
+			let fed = 0;
+			const feeder = (async () => {
+				while (fed < total) {
+					live.push(chunk);
+					fed += chunk.length;
+					if (fed % (chunk.length * 8) === 0) await sleep(1);
+				}
+				live.end();
+			})();
+			let finished = false;
+			void result.then(() => {
+				finished = true;
+			});
+			await clock.drive(() => finished);
+			await feeder;
+			assert.equal(fx.uploads[0]?.length, fed);
+			assert.ok(sent.length > 400);
+			let widest = 0;
+			let low = 0;
+			for (let high = 0; high < sent.length; high++) {
+				while ((sent[high] as { at: number }).at - (sent[low] as { at: number }).at >= 60_000) low++;
+				widest = Math.max(widest, high - low + 1);
+			}
+			assert.ok(widest <= 260, `window held ${widest}`);
+			assert.ok(widest >= 250, `pacing was not exercised, window held ${widest}`);
+			sent.forEach((entry, index) => {
+				if (index > 0) assert.equal(entry.c, (sent[index - 1] as { c: number }).c + 1);
+			});
+		});
+	});
+
+	it("adds no latency to a burst of ordinary requests", async () => {
+		await withFixture({}, async (fx) => {
+			const clock = fakeClock();
+			const { connection } = await fx.connect("Phone", { pacing: clock.pacing });
+			const responses = await Promise.all(Array.from({ length: 12 }, () => connection.request({ method: "GET", path: "/ok" })));
+			for (const response of responses) assert.equal(text((await readAll(response.body)).bytes), '{"ok":true}');
+			assert.equal(clock.timers.size, 0);
+			assert.equal(clock.state.now, 1_000_000);
+			assert.equal(fx.calls.length, 12);
 		});
 	});
 });

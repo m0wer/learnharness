@@ -131,12 +131,20 @@ describe("phone fetch transport", () => {
 			body: "{}",
 		});
 		assert.deepEqual(connection.calls[0]?.init.headers, { "content-type": "application/json", accept: "text/plain", "last-event-id": "7" });
+
 		connection.reply(200, {}, fixed(""));
 		await target.fetch(new Request(`${ORIGIN}/api/x`, { headers: { accept: "a/b", cookie: "c=d" } }));
 		assert.deepEqual(connection.calls[1]?.init.headers, { accept: "a/b" });
 		connection.reply(200, {}, fixed(""));
 		await target.fetch(new Request(`${ORIGIN}/api/x`, { headers: { accept: "a/b" } }), { headers: { accept: "c/d" } });
 		assert.deepEqual(connection.calls[2]?.init.headers, { accept: "c/d" });
+	});
+
+	it("forwards x-dictation-config", async () => {
+		const { connection, target } = setup();
+		connection.reply(200, {}, fixed(""));
+		await target.fetch("/api/x", { method: "POST", headers: { "X-Dictation-Config": '{"a":1}', "X-Other": "1" }, body: "{}" });
+		assert.deepEqual(connection.calls[0]?.init.headers, { "x-dictation-config": '{"a":1}' });
 	});
 
 	it("encodes string, typed array, array buffer, blob and Request bodies", async () => {
@@ -147,24 +155,92 @@ describe("phone fetch transport", () => {
 		for (const [index, body] of bodies.entries()) {
 			connection.reply(200, {}, fixed(""));
 			await target.fetch("/api/x", { method: "POST", body });
-			assert.deepEqual(Array.from(connection.calls[index]?.init.body ?? []), expected[index]);
+			assert.deepEqual(Array.from((connection.calls[index]?.init.body as Uint8Array | undefined) ?? []), expected[index]);
 		}
 		connection.reply(200, {}, fixed(""));
 		await target.fetch(new Request(`${ORIGIN}/api/x`, { method: "PUT", body: "req" }));
 		assert.equal(connection.calls[4]?.init.method, "PUT");
-		assert.equal(new TextDecoder().decode(connection.calls[4]?.init.body), "req");
+		assert.equal(new TextDecoder().decode(connection.calls[4]?.init.body as Uint8Array), "req");
 		connection.reply(200, {}, fixed(""));
 		await target.fetch("/api/x");
 		assert.equal(connection.calls[5]?.init.body, undefined);
 	});
 
-	it("rejects form data, streams, and other unsupported bodies with a TypeError", async () => {
+	it("rejects form data and other unsupported bodies with a TypeError", async () => {
 		const { connection, target } = setup();
-		const unsupported: unknown[] = [new FormData(), new ReadableStream(), new URLSearchParams("a=1")];
+		const unsupported: unknown[] = [new FormData(), new URLSearchParams("a=1")];
 		for (const body of unsupported) {
 			await assert.rejects(target.fetch("/api/x", { method: "POST", body: body as BodyInit }), TypeError);
 		}
 		assert.equal(connection.calls.length, 0);
+	});
+
+	it("passes stream bodies through unbuffered with duplex half", async () => {
+		const { connection, target } = setup();
+		const source = live();
+		connection.reply(200, {}, fixed(""));
+		await target.fetch("/api/stt/x", { method: "POST", headers: { "content-type": "application/octet-stream" }, body: source.body, duplex: "half" } as RequestInit);
+		const body = connection.calls[0]?.init.body;
+		assert.equal(body, source.body);
+		assert.equal(source.body.locked, false);
+		assert.deepEqual(connection.calls[0]?.init.headers, { "content-type": "application/octet-stream" });
+	});
+
+	it("hands large array, array buffer and blob bodies to the connection for streaming", async () => {
+		const { connection, target } = setup();
+		const big = Uint8Array.from({ length: 40_000 }, (_, index) => index % 251);
+		const bodies: BodyInit[] = [big, big.buffer.slice(0) as ArrayBuffer, new Blob([big])];
+		for (const body of bodies) {
+			connection.reply(200, {}, fixed(""));
+			await target.fetch("/api/x", { method: "POST", body });
+		}
+		const [array, buffer, blob] = connection.calls.map((call) => call.init.body);
+		assert.deepEqual(array, big);
+		assert.deepEqual(buffer, big);
+		assert.ok(blob instanceof ReadableStream);
+		const reader = blob.getReader();
+		const parts: Uint8Array[] = [];
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			parts.push(value);
+		}
+		assert.deepEqual(new Uint8Array(Buffer.concat(parts)), big);
+	});
+
+	it("keeps a small Request body inline and streams a large or live one without buffering it", async () => {
+		const { connection, target } = setup();
+		const big = Uint8Array.from({ length: 70_000 }, (_, index) => index % 253);
+		connection.reply(200, {}, fixed(""));
+		await target.fetch(new Request(`${ORIGIN}/api/x`, { method: "POST", body: big, duplex: "half" } as RequestInit));
+		const streamed = connection.calls[0]?.init.body;
+		assert.ok(streamed instanceof ReadableStream);
+		const reader = streamed.getReader();
+		const parts: Uint8Array[] = [];
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			parts.push(value);
+		}
+		assert.deepEqual(new Uint8Array(Buffer.concat(parts)), big);
+
+		const source = live();
+		connection.reply(200, {}, fixed(""));
+		const sent = target.fetch(new Request(`${ORIGIN}/api/x`, { method: "POST", body: source.body, duplex: "half" } as RequestInit));
+		source.push("a".repeat(30_000));
+		await sent;
+		const liveBody = connection.calls[1]?.init.body;
+		assert.ok(liveBody instanceof ReadableStream);
+		source.push("b".repeat(10));
+		source.end();
+		const liveReader = liveBody.getReader();
+		let total = "";
+		for (;;) {
+			const { done, value } = await liveReader.read();
+			if (done) break;
+			total += new TextDecoder().decode(value);
+		}
+		assert.equal(total, "a".repeat(30_000) + "b".repeat(10));
 	});
 
 	it("supports GET, POST, PUT and DELETE and rejects other methods", async () => {

@@ -4,8 +4,10 @@ import {
 	API_COMPAT,
 	Channel,
 	DeviceHandshaker,
+	MAX_DEVICE_FRAME_BYTES,
 	MAX_DEVICE_RECORD_BYTES,
 	MAX_REQUEST_BODY_BYTES,
+	MAX_STREAMED_REQUEST_BYTES,
 	MAX_SESSION_AGE_MS,
 	PROTOCOL,
 	ProtocolError,
@@ -574,6 +576,32 @@ describe("records", () => {
 		await rejectsWith(s.hostChannel.open(oversized), "too_large");
 	});
 
+	it("fits a full streamed data chunk and a request with every header at its cap", async () => {
+		const s = await active();
+		const chunk: AppMessage = { type: "data", id: 4294967295, d: encodeB64u(new Uint8Array(MAX_REQUEST_BODY_BYTES).fill(255)) };
+		const chunkRec = await s.deviceChannel.seal(chunk);
+		assert.ok(decodeB64u(chunkRec.d).length - 16 <= MAX_DEVICE_RECORD_BYTES);
+		assert.ok(JSON.stringify({ t: "msg", body: JSON.stringify(chunkRec) }).length <= MAX_DEVICE_FRAME_BYTES);
+		assert.deepEqual(await s.hostChannel.open(chunkRec), chunk);
+		const widest: AppMessage = {
+			type: "req",
+			id: 4294967295,
+			method: "POST",
+			path: "/" + "\\".repeat(1023),
+			headers: {
+				"content-type": "\\".repeat(256),
+				accept: "\\".repeat(256),
+				"last-event-id": "\\".repeat(256),
+				"x-dictation-config": "\\".repeat(8192),
+			},
+			stream: true,
+		};
+		const widestRec = await s.deviceChannel.seal(widest);
+		assert.ok(decodeB64u(widestRec.d).length - 16 <= MAX_DEVICE_RECORD_BYTES);
+		assert.ok(JSON.stringify({ t: "msg", body: JSON.stringify(widestRec) }).length <= MAX_DEVICE_FRAME_BYTES);
+		assert.deepEqual(await s.hostChannel.open(widestRec), widest);
+	});
+
 	it("requires a rekey at the record limit and at the age limit", async () => {
 		const limited = await active({ maxRecords: 3 });
 		for (let i = 0; i < 2; i++) await limited.hostChannel.open(await limited.deviceChannel.seal({ type: "ping" }));
@@ -616,6 +644,11 @@ describe("records", () => {
 });
 
 describe("application messages", () => {
+	it("pins the compat version and streamed upload cap", () => {
+		assert.equal(API_COMPAT, 2);
+		assert.equal(MAX_STREAMED_REQUEST_BYTES, 20 * 1024 * 1024);
+	});
+
 	it("accepts the documented device and host messages", () => {
 		const device: unknown[] = [
 			{ type: "req", id: 0, method: "DELETE", path: "/api/a?b=1" },
@@ -623,6 +656,11 @@ describe("application messages", () => {
 			{ type: "cancel", id: 3 },
 			{ type: "name", name: "Pixel" },
 			{ type: "ping" },
+			{ type: "req", id: 4, method: "POST", path: "/x", stream: true },
+			{ type: "req", id: 5, method: "PUT", path: "/x", headers: { "x-dictation-config": "x".repeat(8192) }, stream: true },
+			{ type: "data", id: 4, d: encodeB64u(new Uint8Array(MAX_REQUEST_BODY_BYTES)) },
+			{ type: "data", id: 4, d: "" },
+			{ type: "end", id: 4 },
 		];
 		for (const message of device) assert.deepEqual(parseAppMessage(message, "device"), message);
 		const host: unknown[] = [
@@ -650,6 +688,22 @@ describe("application messages", () => {
 			{ type: "req", id: 1, method: "GET", path: "/x", headers: { Accept: "x" } },
 			{ type: "req", id: 1, method: "GET", path: "/x", headers: { accept: "a\r\nb: c" } },
 			{ type: "req", id: 1, method: "POST", path: "/x", body: "***" },
+			{ type: "req", id: 1, method: "POST", path: "/x", body: encodeB64u(new Uint8Array(3)), stream: true },
+			{ type: "req", id: 1, method: "GET", path: "/x", stream: true },
+			{ type: "req", id: 1, method: "DELETE", path: "/x", stream: true },
+			{ type: "req", id: 1, method: "POST", path: "/x", stream: false },
+			{ type: "req", id: 1, method: "POST", path: "/x", stream: "true" },
+			{ type: "req", id: 1, method: "POST", path: "/x", headers: { "x-dictation-config": "x".repeat(8193) } },
+			{ type: "req", id: 1, method: "POST", path: "/x", headers: { "content-type": "x".repeat(257) } },
+			{ type: "req", id: 1, method: "POST", path: "/x", headers: { "x-dictation-config": "a\nb" } },
+			{ type: "req", id: 1, method: "POST", path: "/x", headers: { "x-other": "1" } },
+			{ type: "data", id: 1, d: encodeB64u(new Uint8Array(MAX_REQUEST_BODY_BYTES + 1)) },
+			{ type: "data", id: 1 },
+			{ type: "data", id: 1, d: "***" },
+			{ type: "data", id: 1, d: "AA", extra: 1 },
+			{ type: "end", id: 1, error: "boom" },
+			{ type: "end" },
+			{ type: "end", id: -1 },
 			{ type: "cancel" },
 			{ type: "name", name: "x".repeat(65) },
 			{ type: "name", name: "a\nb" },

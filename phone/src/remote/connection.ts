@@ -2,6 +2,7 @@ import {
 	API_COMPAT,
 	DeviceHandshaker,
 	MAX_REQUEST_BODY_BYTES,
+	MAX_STREAMED_REQUEST_BYTES,
 	ProtocolError,
 	decodeB64u,
 	encodeB64u,
@@ -21,12 +22,20 @@ export type PhoneRequest = {
 	method: "GET" | "POST" | "PUT" | "DELETE";
 	path: string;
 	headers?: Record<string, string>;
-	body?: Uint8Array;
+	body?: Uint8Array | ReadableStream<Uint8Array>;
 };
 
 export type PhoneResponse = { status: number; headers: Record<string, string>; body: ReadableStream<Uint8Array> };
 
-export type PhoneConnectionOptions = { WebSocketImpl?: typeof WebSocket; store?: IdentityStore; now?: () => number };
+export type PacingOptions = {
+	burst?: number;
+	perSecond?: number;
+	now?: () => number;
+	setTimer?: (callback: () => void, ms: number) => unknown;
+	clearTimer?: (handle: unknown) => void;
+};
+
+export type PhoneConnectionOptions = { WebSocketImpl?: typeof WebSocket; store?: IdentityStore; now?: () => number; pacing?: PacingOptions };
 
 export const PAUSED_MESSAGE = "Phone access is paused until file access is restricted on the computer.";
 
@@ -42,11 +51,17 @@ const BACKOFF_MIN_MS = 1000;
 const BACKOFF_MAX_MS = 30_000;
 const REPLACED_CLOSE_CODE = 4000;
 const PAUSED_PROBE_BYTES = 1024;
+const PACING_BURST = 20;
+const PACING_PER_SECOND = 4;
+const TOKEN_EPSILON = 1e-9;
 const METHODS = new Set(["GET", "POST", "PUT", "DELETE"]);
+
+type Upload = { next(): Promise<Uint8Array | null>; cancel(): void };
 
 type Pending = {
 	id: number;
 	message: ReqMessage;
+	upload: Upload | null;
 	resolve: (response: PhoneResponse) => void;
 	reject: (error: unknown) => void;
 	phase: "waiting" | "sent" | "streaming";
@@ -59,6 +74,7 @@ type Pending = {
 };
 
 type Session = {
+	pacer: Pacer;
 	handshaker: DeviceHandshaker;
 	sid: string | null;
 	completing: boolean;
@@ -80,11 +96,101 @@ function backoff(attempt: number): number {
 	return base * (0.7 + Math.random() * 0.3);
 }
 
+function bytesUpload(bytes: Uint8Array): Upload {
+	let offset = 0;
+	return {
+		async next() {
+			if (offset >= bytes.length) return null;
+			const chunk = bytes.subarray(offset, offset + MAX_REQUEST_BODY_BYTES);
+			offset += chunk.length;
+			return chunk;
+		},
+		cancel() {
+			offset = bytes.length;
+		},
+	};
+}
+
+function streamUpload(stream: ReadableStream<Uint8Array>): Upload {
+	const reader = stream.getReader();
+	return {
+		async next() {
+			const { done, value } = await reader.read();
+			if (done) return null;
+			if (!(value instanceof Uint8Array)) throw new TypeError("Request body chunks must be bytes");
+			return value;
+		},
+		cancel() {
+			void reader.cancel().catch(() => {});
+		},
+	};
+}
+
+type Paced = { task: () => Promise<void>; resolve: () => void; reject: (error: unknown) => void };
+
+class Pacer {
+	#burst: number;
+	#perSecond: number;
+	#now: () => number;
+	#setTimer: (callback: () => void, ms: number) => unknown;
+	#clearTimer: (handle: unknown) => void;
+	#tokens: number;
+	#last: number;
+	#queue: Paced[] = [];
+	#timer: unknown = null;
+	#tail: Promise<void> = Promise.resolve();
+	#closed = false;
+
+	constructor(options: PacingOptions = {}) {
+		this.#burst = options.burst ?? PACING_BURST;
+		this.#perSecond = options.perSecond ?? PACING_PER_SECOND;
+		this.#now = options.now ?? Date.now;
+		this.#setTimer = options.setTimer ?? ((callback, ms) => setTimeout(callback, ms));
+		this.#clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+		this.#tokens = this.#burst;
+		this.#last = this.#now();
+	}
+
+	send(task: () => Promise<void>): Promise<void> {
+		if (this.#closed) return Promise.reject(new Error("closed"));
+		return new Promise<void>((resolve, reject) => {
+			this.#queue.push({ task, resolve, reject });
+			this.#drain();
+		});
+	}
+
+	close(): void {
+		this.#closed = true;
+		if (this.#timer !== null) this.#clearTimer(this.#timer);
+		this.#timer = null;
+		for (const entry of this.#queue.splice(0)) entry.reject(new Error("closed"));
+	}
+
+	#drain(): void {
+		const now = this.#now();
+		this.#tokens = Math.min(this.#burst, this.#tokens + (Math.max(0, now - this.#last) * this.#perSecond) / 1000);
+		this.#last = now;
+		while (this.#queue.length > 0 && this.#tokens >= 1 - TOKEN_EPSILON) {
+			this.#tokens -= 1;
+			const entry = this.#queue.shift() as Paced;
+			this.#tail = this.#tail.then(entry.task).then(entry.resolve, entry.reject);
+		}
+		if (this.#queue.length > 0 && this.#timer === null) {
+			const wait = Math.max(1, Math.ceil(((1 - this.#tokens) * 1000) / this.#perSecond));
+			this.#timer = this.#setTimer(() => {
+				this.#timer = null;
+				this.#drain();
+			}, wait);
+		}
+	}
+}
+
 export class PhoneConnection {
 	#identity: PhoneIdentity;
 	#WebSocketImpl: typeof WebSocket | undefined;
 	#store: IdentityStore | undefined;
 	#now: Clock | undefined;
+	#pacing: PacingOptions | undefined;
 	#state: ConnectionState = { status: "connecting" };
 	#listeners = new Set<(state: ConnectionState) => void>();
 	#running = false;
@@ -107,6 +213,7 @@ export class PhoneConnection {
 		this.#WebSocketImpl = options.WebSocketImpl;
 		this.#store = options.store;
 		this.#now = options.now;
+		this.#pacing = options.pacing;
 	}
 
 	get state(): ConnectionState {
@@ -158,24 +265,28 @@ export class PhoneConnection {
 
 	request(init: PhoneRequest, signal?: AbortSignal): Promise<PhoneResponse> {
 		return new Promise<PhoneResponse>((resolve, reject) => {
-			let message: ReqMessage;
+			let built: { message: ReqMessage; upload: Upload | null };
 			try {
-				message = this.#buildMessage(init);
+				built = this.#buildMessage(init);
 			} catch (error) {
 				reject(error);
 				return;
 			}
+			const { message, upload } = built;
 			if (signal?.aborted) {
+				upload?.cancel();
 				reject(abortError());
 				return;
 			}
 			if (this.#halted) {
+				upload?.cancel();
 				reject(new TypeError(NETWORK_FAILED));
 				return;
 			}
 			const pending: Pending = {
 				id: message.id,
 				message,
+				upload,
 				resolve,
 				reject,
 				phase: "waiting",
@@ -195,21 +306,26 @@ export class PhoneConnection {
 		});
 	}
 
-	#buildMessage(init: PhoneRequest): ReqMessage {
+	#buildMessage(init: PhoneRequest): { message: ReqMessage; upload: Upload | null } {
 		if (!METHODS.has(init.method)) throw new TypeError(`Unsupported method ${String(init.method)}`);
-		if (init.body && init.body.length > MAX_REQUEST_BODY_BYTES) throw new TypeError("Request body is too large");
-		if (init.body && init.method === "GET") throw new TypeError("GET requests cannot have a body");
+		const body = init.body;
+		if (body && init.method === "GET") throw new TypeError("GET requests cannot have a body");
+		if (body instanceof Uint8Array && body.length > MAX_STREAMED_REQUEST_BYTES) throw new TypeError("Request body is too large");
+		const streamed = body instanceof ReadableStream || (body !== undefined && body.length > MAX_REQUEST_BODY_BYTES);
 		const id = this.#nextId;
 		const message: ReqMessage = { type: "req", id, method: init.method, path: init.path };
 		if (init.headers && Object.keys(init.headers).length > 0) message.headers = { ...init.headers };
-		if (init.body && init.body.length > 0) message.body = encodeB64u(init.body);
+		if (streamed) message.stream = true;
+		else if (body && body.length > 0) message.body = encodeB64u(body);
 		try {
 			parseAppMessage(message, "device");
 		} catch {
 			throw new TypeError("Invalid request");
 		}
+		let upload: Upload | null = null;
+		if (streamed) upload = body instanceof ReadableStream ? streamUpload(body) : bytesUpload(body as Uint8Array);
 		this.#nextId = (this.#nextId + 1) % 2 ** 32;
-		return message;
+		return { message, upload };
 	}
 
 	#setState(status: ConnectionStatus, detail?: string): void {
@@ -303,6 +419,7 @@ export class PhoneConnection {
 		this.#clearHandshakeRetry();
 		this.#dropSession(new TypeError(NETWORK_FAILED));
 		const session: Session = {
+			pacer: new Pacer(this.#pacing),
 			handshaker: new DeviceHandshaker({ device: this.#identity.device, hostSpki: this.#identity.hostSpki, now: this.#now }),
 			sid: null,
 			completing: false,
@@ -420,11 +537,14 @@ export class PhoneConnection {
 		this.#onSocketLost(1006);
 	}
 
-	async #sendMessage(session: Session, message: AppMessage): Promise<void> {
-		const channel = session.channel;
-		if (!channel) throw new Error("no channel");
-		const record = await channel.seal(message);
-		if (this.#session === session) this.#socket?.send(JSON.stringify(record));
+	#sendMessage(session: Session, message: AppMessage, wanted: () => boolean = () => true): Promise<void> {
+		return session.pacer.send(async () => {
+			const channel = session.channel;
+			if (!channel) throw new Error("no channel");
+			if (!wanted()) return;
+			const record = await channel.seal(message);
+			if (this.#session === session) this.#socket?.send(JSON.stringify(record));
+		});
 	}
 
 	#sessionFailed(session: Session): void {
@@ -448,6 +568,7 @@ export class PhoneConnection {
 		if (session.handshakeTimer) clearTimeout(session.handshakeTimer);
 		if (session.pingTimer) clearInterval(session.pingTimer);
 		if (session.probeTimer) clearTimeout(session.probeTimer);
+		session.pacer.close();
 		session.channel?.close();
 		for (const pending of session.requests.values()) this.#fail(pending, error);
 		session.requests.clear();
@@ -476,7 +597,14 @@ export class PhoneConnection {
 		for (const pending of this.#waiting.splice(0)) this.#fail(pending, new TypeError(NETWORK_FAILED));
 	}
 
+	#stopUpload(pending: Pending): void {
+		const upload = pending.upload;
+		pending.upload = null;
+		upload?.cancel();
+	}
+
 	#settle(pending: Pending): void {
+		this.#stopUpload(pending);
 		if (pending.timer) clearTimeout(pending.timer);
 		pending.timer = null;
 		if (pending.signal && pending.onAbort) pending.signal.removeEventListener("abort", pending.onAbort);
@@ -496,7 +624,7 @@ export class PhoneConnection {
 		}
 	}
 
-	#abortPending(pending: Pending): void {
+	#abortPending(pending: Pending, error: Error | DOMException = abortError()): void {
 		const index = this.#waiting.indexOf(pending);
 		if (index >= 0) this.#waiting.splice(index, 1);
 		const session = this.#session;
@@ -504,7 +632,7 @@ export class PhoneConnection {
 			session.requests.delete(pending.id);
 			this.#sendMessage(session, { type: "cancel", id: pending.id }).catch(() => {});
 		}
-		this.#fail(pending, abortError());
+		this.#fail(pending, error);
 		this.#pump();
 	}
 
@@ -540,6 +668,39 @@ export class PhoneConnection {
 			pending.phase = "sent";
 			session.requests.set(pending.id, pending);
 			this.#sendMessage(session, pending.message).catch(() => this.#sessionFailed(session));
+			if (pending.upload) void this.#upload(session, pending, pending.upload);
+		}
+	}
+
+	async #upload(session: Session, pending: Pending, upload: Upload): Promise<void> {
+		const live = () => this.#session === session && pending.upload === upload;
+		let total = 0;
+		try {
+			for (;;) {
+				let chunk: Uint8Array | null;
+				try {
+					chunk = await upload.next();
+				} catch (error) {
+					if (live()) this.#abortPending(pending, error instanceof Error ? error : new TypeError("Request body failed"));
+					return;
+				}
+				if (!live()) return;
+				if (chunk === null) break;
+				for (let offset = 0; offset < chunk.length; offset += MAX_REQUEST_BODY_BYTES) {
+					const part = chunk.subarray(offset, offset + MAX_REQUEST_BODY_BYTES);
+					total += part.length;
+					if (total > MAX_STREAMED_REQUEST_BYTES) {
+						this.#abortPending(pending, new TypeError("Request body is too large"));
+						return;
+					}
+					await this.#sendMessage(session, { type: "data", id: pending.id, d: encodeB64u(part) }, live);
+					if (!live()) return;
+				}
+			}
+			await this.#sendMessage(session, { type: "end", id: pending.id }, live);
+			if (live()) pending.upload = null;
+		} catch {
+			if (live()) this.#sessionFailed(session);
 		}
 	}
 
