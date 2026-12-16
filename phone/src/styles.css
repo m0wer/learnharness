@@ -26,26 +26,99 @@
 	--font-sans3: "Source Sans 3 Variable";
 }
 
-[data-testid="dictation-toggle"][aria-label^="Dictation failed"] {
-	height: auto;
-	min-height: 1.75rem;
-	align-items: flex-start;
-	justify-content: flex-start;
-	padding: 0.375rem 0.625rem;
-	text-align: left;
+.lh-app-shell [data-page-frame] {
+	height: 100%;
+}
+
+.lh-app-shell [data-page-frame] > div > header {
+	display: none;
+}
+
+.lh-app-shell div:has(> div > [data-testid="stats-bar"]) {
+	padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 0.25rem);
+}
+
+.lh-app-shell [data-testid="composer"] :is([data-testid="attach-files"], button[type="submit"]) {
+	display: none;
+}
+
+.lh-app-shell [data-testid="composer"] .lh-input {
+	min-height: 2.75rem;
+	max-height: 8.5rem;
+	overflow-y: auto;
+}
+
+.lh-phone-stats:not([data-recording]) [data-testid="dictation-toggle"] {
+	width: 2.75rem;
+	height: 2.75rem;
+	padding: 0;
+	justify-content: center;
+}
+
+.lh-phone-stats:not([data-recording]) [data-testid="dictation-toggle"] > span {
+	display: none;
+}
+
+.lh-phone-stats:not([data-recording]) [data-testid="dictation-toggle"] > svg {
+	width: 1.25rem;
+	height: 1.25rem;
+}
+
+.lh-phone-stats[data-recording] [data-testid="dictation-toggle"] {
+	min-width: 2.75rem;
+	height: 2.75rem;
+	padding: 0 0.75rem;
 	font-size: 0.875rem;
-	line-height: 1.25rem;
 }
 
-[data-testid="dictation-toggle"][aria-label^="Dictation failed"] > svg {
+.lh-phone-stats [data-testid="model-control"] {
+	min-width: 0;
+}
+
+.lh-phone-stats [data-testid="stats-model"],
+.lh-phone-stats [data-testid="stats-thinking"] {
+	min-height: 2.75rem;
+}
+
+.lh-phone-stats [data-testid="stats-model"] {
+	min-width: 2.75rem;
+}
+
+.lh-phone-stats [data-testid="stats-model"] > span:first-child {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.lh-phone-stats [data-testid="stats-thinking"] {
 	flex-shrink: 0;
-	margin-top: 0.1875rem;
 }
 
-[data-testid="dictation-toggle"][aria-label^="Dictation failed"] > span {
-	max-width: none;
-	overflow: visible;
-	text-overflow: clip;
-	white-space: normal;
-	overflow-wrap: anywhere;
+.lh-app-shell :is([data-testid="thinking-field"], [data-testid="answer-field"], [data-testid="practice-dock"]) .justify-between > span[aria-hidden="true"] {
+	display: none;
+}
+
+.lh-app-shell [data-question-options] :is(button, [role="radio"], [role="checkbox"]) {
+	min-height: 2.75rem;
+}
+
+.lh-app-shell [data-testid="question-dock"] form button[type="submit"],
+.lh-app-shell [data-testid="practice-send"] {
+	width: 100%;
+	min-height: 2.75rem;
+}
+
+.lh-app-shell [data-testid="question-dock"] {
+	display: flex;
+	flex-direction: column;
+	max-height: 60dvh;
+}
+
+.lh-app-shell [data-testid="question-dock"] > [data-dock-scroll-area] {
+	min-height: 0;
+}
+
+.lh-app-shell [data-testid="question-dock"] > form {
+	flex-shrink: 0;
 }
