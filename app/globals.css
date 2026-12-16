@@ -1070,3 +1070,26 @@ header:has(> [data-right-panel-reveal]:not([hidden])) > [data-top-bar-flow] {
 	outline: 1px solid var(--border);
 	border-radius: 0.25rem;
 }
+
+/* Phone-width overrides (below the 640px window floor the desktop shell
+   never reaches). Mirrors MOBILE_QUERY in components/sidebar.tsx. The
+   shell pads by the device safe areas (notch, home indicator; exposed by
+   viewport-fit=cover), form fields stay at 16px so iOS Safari does not zoom
+   on focus, and the page itself never rubber-bands behind the app. */
+@media (max-width: 639px) {
+	html {
+		-webkit-text-size-adjust: 100%;
+		-webkit-tap-highlight-color: transparent;
+	}
+	body {
+		overscroll-behavior: none;
+	}
+	.lh-app-shell {
+		padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+	}
+	input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+	textarea,
+	select {
+		font-size: 16px;
+	}
+}
