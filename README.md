@@ -28,7 +28,7 @@ Open **Tutor** in the sidebar or visit `/tutor` to continue one conversation. Br
 
 The tutor uses the transcript and, when enabled, saved-session search to revisit earlier reasoning. Compaction keeps a summary of open questions, proposed connections and revisions. The original conversation stays on disk. Saved-session search can also surface Tutor messages in other sessions, and retrieved text can go to your selected model provider. Tutor conversations are excluded from knowledge graph extraction so hypotheses can stay tentative.
 
-The [phone setup](docs/getting-started.md#continue-with-tutor-on-android) uses one web server for both devices. The installable web app opens directly in Tutor.
+The [phone setup](docs/getting-started.md#continue-with-tutor-on-your-phone) lets a paired phone reach the Tutor in the desktop app through an end-to-end encrypted relay. The installable web app opens directly in Tutor.
 
 ## How it works
 

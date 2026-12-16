@@ -17,7 +17,7 @@ docker build -f relay/Dockerfile -t learnharness-relay .
 docker run -p 8080:8080 learnharness-relay
 ```
 
-Put it behind a TLS terminating reverse proxy and expose it as `wss://your.host/ws`. Health check: `GET /health`.
+Put it behind a TLS terminating reverse proxy and expose it as `wss://your.host/ws`. Health check: `GET /health`. The `relay-image.yml` workflow builds the same image for a fork and pushes it to its container registry. Pairing steps and the trust model are in the [phone setup guide](../docs/getting-started.md#continue-with-tutor-on-your-phone).
 
 ## Environment
 
