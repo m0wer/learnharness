@@ -27,6 +27,7 @@ import {
 	type ProberToolContext,
 	type TeacherToolContext,
 } from "./tools.ts";
+import { tutorAwaitedJobTools } from "./tutor-jobs.ts";
 import { practiceTools, createPracticeGate, type PracticeGate, type PracticeToolContext } from "./tools/practice.ts";
 import { pluginProblemTools, isPluginProblemPoseAcknowledgment, type NativePluginProblemContribution } from "./plugin-problem-tools.ts";
 import { healToolRecord, withArgumentHeal } from "./tools/heal.ts";
@@ -533,7 +534,7 @@ export function createPracticeAgent(ctx: PracticeToolContext, opts: AgentBuildOp
 
 export function createTutorAgent(ctx: PracticeToolContext, opts: AgentBuildOptions = {}) {
 	const gate = createPracticeGate(ctx);
-	const tools = practiceTools(ctx, gate);
+	const tools = tutorAwaitedJobTools(practiceTools(ctx, gate), ctx.jobs);
 	const check = quizMechanics(opts.toolToggles) === "free" ? probeExplainTool : probeQuizTool;
 	const questions = healToolRecord({ [check.name]: check, ask_user_question: askUserQuestionTool });
 	let pending = false;
