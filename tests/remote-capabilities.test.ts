@@ -9,8 +9,8 @@ const T = "chat_abc_12345678";
 const OTHER = "chat_zzz_87654321";
 const FORBIDDEN = { error: "Not available on the phone." };
 
-type Call = { url: string; method: string; headers: Record<string, string>; body: string | undefined; signal: AbortSignal | undefined; redirect: string | undefined };
-type Responder = (call: Call) => Response | undefined;
+type Call = { url: string; method: string; headers: Record<string, string>; body: string | undefined; signal: AbortSignal | undefined; redirect: string | undefined; duplex: string | undefined };
+type Responder = (call: Call) => Response | undefined | Promise<Response | undefined>;
 
 function fixture(responder: Responder = () => undefined, tutor: string | null = T) {
 	const calls: Call[] = [];
@@ -22,9 +22,10 @@ function fixture(responder: Responder = () => undefined, tutor: string | null = 
 			body: init?.body as string | undefined,
 			signal: init?.signal ?? undefined,
 			redirect: init?.redirect,
+			duplex: (init as { duplex?: string } | undefined)?.duplex,
 		};
 		calls.push(call);
-		const custom = responder(call);
+		const custom = await responder(call);
 		if (custom) return custom;
 		if (call.url === `${ORIGIN}/api/chats` && call.method === "GET") {
 			const chats = [
@@ -36,8 +37,8 @@ function fixture(responder: Responder = () => undefined, tutor: string | null = 
 		if (call.url === `${ORIGIN}/api/chats` && call.method === "POST") return Response.json({ id: T, title: "Tutor" });
 		return Response.json({ ok: true });
 	}) as typeof fetch;
-	const run = (request: Omit<ReqMessage, "type" | "id">, signal: AbortSignal = new AbortController().signal) =>
-		executeRemoteRequest({ type: "req", id: 1, ...request }, { signal, origin: ORIGIN, secret: SECRET, fetchImpl });
+	const run = (request: Omit<ReqMessage, "type" | "id">, signal: AbortSignal = new AbortController().signal, stream?: ReadableStream<Uint8Array>) =>
+		executeRemoteRequest({ type: "req", id: 1, ...request }, { signal, origin: ORIGIN, secret: SECRET, fetchImpl, body: stream });
 	const proxied = () => calls.filter((c) => !(c.url === `${ORIGIN}/api/chats` && c.method === "GET" && c.headers.accept === "application/json"));
 	return { calls, run, proxied };
 }
@@ -179,7 +180,8 @@ describe("refusals", () => {
 		["prompts", { method: "GET", path: "/api/settings/prompts" }],
 		["theme write", { method: "POST", path: "/api/themes", body: body({}) }],
 		["theme delete", { method: "DELETE", path: "/api/themes/mine" }],
-		["keys", { method: "GET", path: "/api/keys" }],
+		["key detail", { method: "GET", path: "/api/keys/OPENAI_API_KEY" }],
+		["keys query", { method: "GET", path: "/api/keys?x=1" }],
 		["key write", { method: "POST", path: "/api/keys", body: body({}) }],
 		["graph", { method: "GET", path: "/api/graph" }],
 		["graph import", { method: "POST", path: "/api/graph/import", body: body({}) }],
@@ -263,7 +265,6 @@ describe("stubs", () => {
 		["/api/themes", (v: Record<string, unknown>) => Array.isArray(v.themes) && v.themes.length > 0],
 		["/api/plugins", (v: Record<string, unknown>) => Array.isArray(v.plugins) && v.plugins.length === 0 && v.communityEnabled === false],
 		["/api/subscriptions", (v: Record<string, unknown>) => Array.isArray(v.native) && v.native.length === 0],
-		["/api/settings", (v: Record<string, unknown>) => v.settings === null && v.dictationEngine === null],
 	] as const) {
 		it(`${path} answers locally`, async () => {
 			const { run, calls } = fixture();
@@ -466,4 +467,154 @@ describe("event filter", () => {
 		const res = await run({ method: "GET", path: "/api/events" });
 		await assert.rejects(text(res), /too large/);
 	});
+});
+
+describe("dictation routes", () => {
+	const CONFIG = encodeURIComponent(JSON.stringify({ engine: "custom", language: "en", customBaseUrl: "http://stt.test/v1", customModel: "whisper", groqModel: "whisper-large-v3-turbo" }));
+	const upload = (engine = "custom", extra: Partial<Omit<ReqMessage, "type" | "id">> = {}): Omit<ReqMessage, "type" | "id"> => ({
+		method: "POST", path: `/api/stt/transcribe/${engine}`, headers: { "content-type": "application/octet-stream", "x-dictation-config": CONFIG }, ...extra,
+	});
+	const streamOf = (chunks: Uint8Array[]) => new ReadableStream<Uint8Array>({ start(c) { for (const chunk of chunks) c.enqueue(chunk); c.close(); } });
+	const settings = {
+		version: 1,
+		general: { name: "private" },
+		dictation: { engine: "custom", language: "en", customBaseUrl: "http://stt.test/v1", customModel: "whisper", groqModel: "whisper-large-v3", secret: "x" },
+		models: { strong: { model: { provider: "p", id: "m1", baseUrl: "http://internal" }, thinkingLevel: "high", cacheRetention: "long" }, cheap: { model: { provider: "q", id: "z" } } },
+		graph: { enabled: false, rendering: false, extractionChunkTokens: 900 },
+		customProvider: { baseUrl: "http://internal" },
+		agent: { workerRequestConcurrency: 3 },
+	};
+
+	it("projects settings to the fields the phone readers use", async () => {
+		const { run } = fixture((call) => (call.url.endsWith("/api/settings") ? Response.json({ settings, dictationEngine: "custom", fileAccessError: "boom" }) : undefined));
+		const res = await run({ method: "GET", path: "/api/settings" });
+		assert.equal(res.status, 200);
+		assert.deepEqual(await json(res), {
+			settings: {
+				version: 1,
+				dictation: { engine: "custom", language: "en", customBaseUrl: "http://stt.test/v1", customModel: "whisper", groqModel: "whisper-large-v3" },
+				models: { strong: { model: { provider: "p", id: "m1" }, thinkingLevel: "high" } },
+				graph: { enabled: false, extractionChunkTokens: 900 },
+			},
+			dictationEngine: "custom",
+		});
+	});
+
+	it("keeps first-boot and unconfirmed engine states distinct", async () => {
+		const first = fixture(() => Response.json({ settings: null, dictationEngine: null }));
+		assert.deepEqual(await json(await first.run({ method: "GET", path: "/api/settings" })), { settings: null, dictationEngine: null });
+		const unknown = fixture(() => Response.json({ settings: { version: 1 }, dictationEngine: "bogus" }));
+		assert.deepEqual(await json(await unknown.run({ method: "GET", path: "/api/settings" })), { settings: { version: 1 } });
+		const invalid = fixture(() => Response.json({ settings: {} }));
+		assert.deepEqual(await json(await invalid.run({ method: "GET", path: "/api/settings" })), { settings: {} });
+	});
+
+	it("filters keys to the two dictation providers and reduces them to presence", async () => {
+		const keys = [
+			{ id: "OPENAI_API_KEY", present: true, masked: "...abcd", source: "file" },
+			{ id: "GROQ_API_KEY", present: false },
+			{ id: "OPENROUTER_API_KEY", present: true },
+			{ id: "DEEPGRAM_API_KEY", present: true },
+		];
+		const { run } = fixture((call) => (call.url.endsWith("/api/keys") ? Response.json({ keys, providers: [{ id: "x" }] }) : undefined));
+		assert.deepEqual(await json(await run({ method: "GET", path: "/api/keys" })), { keys: [{ id: "OPENAI_API_KEY", present: true }, { id: "GROQ_API_KEY", present: false }] });
+	});
+
+	it("projects the local model state", async () => {
+		const { run } = fixture((call) => (call.url.endsWith("/api/stt/local") ? Response.json({ model: { state: "ready", id: "p", label: "Parakeet", path: "/home/x", progress: 1 } }) : undefined));
+		assert.deepEqual(await json(await run({ method: "GET", path: "/api/stt/local" })), { model: { state: "ready" } });
+	});
+
+	it("passes the Deepgram token and its failure status through", async () => {
+		const ok = fixture((call) => (call.url.endsWith("/api/stt/token") ? Response.json({ token: "jwt", extra: 1 }) : undefined));
+		assert.deepEqual(await json(await ok.run({ method: "GET", path: "/api/stt/token" })), { token: "jwt" });
+		const keyless = fixture(() => Response.json({ message: "No DEEPGRAM_API_KEY", detail: "x" }, { status: 503 }));
+		const res = await keyless.run({ method: "GET", path: "/api/stt/token" });
+		assert.equal(res.status, 503);
+		assert.deepEqual(await json(res), { message: "No DEEPGRAM_API_KEY" });
+	});
+
+	it("streams a large recording to the app with duplex and the saved-settings header", async () => {
+		const chunks = [new Uint8Array(16384).fill(1), new Uint8Array(16384).fill(2)];
+		let received = 0;
+		const { run, calls } = fixture(async (call) => {
+			if (!call.url.includes("/api/stt/transcribe/")) return undefined;
+			received = (await new Response(call.body as unknown as ReadableStream<Uint8Array>).arrayBuffer()).byteLength;
+			return Response.json({ text: "hello", usage: 1 });
+		});
+		const res = await run(upload(), new AbortController().signal, streamOf(chunks));
+		assert.equal(res.status, 200);
+		assert.deepEqual(await json(res), { text: "hello" });
+		const call = calls.find((c) => c.url.includes("/api/stt/"))!;
+		assert.equal(call.url, `${ORIGIN}/api/stt/transcribe/custom`);
+		assert.equal(call.method, "POST");
+		assert.equal(call.duplex, "half");
+		assert.equal(call.redirect, "manual");
+		assert.equal(call.headers["x-learnharness-desktop"], SECRET);
+		assert.equal(call.headers["content-type"], "application/octet-stream");
+		assert.equal(call.headers["x-dictation-config"], CONFIG);
+		assert.equal(received, 32768);
+	});
+
+	it("sends an inline body as a stream", async () => {
+		let received: number[] = [];
+		const { run, calls } = fixture(async (call) => {
+			if (!call.url.includes("/api/stt/transcribe/")) return undefined;
+			received = [...new Uint8Array(await new Response(call.body as unknown as ReadableStream<Uint8Array>).arrayBuffer())];
+			return Response.json({ text: "hi" });
+		});
+		const res = await run(upload("openai", { body: encodeB64u(new Uint8Array([1, 2, 3, 4])) }));
+		assert.deepEqual(await json(res), { text: "hi" });
+		assert.equal(calls.find((c) => c.url.includes("/api/stt/"))!.duplex, "half");
+		assert.deepEqual(received, [1, 2, 3, 4]);
+	});
+
+	it("reduces transcription failures to their message and keeps the status", async () => {
+		const { run } = fixture(() => Response.json({ message: "Dictation settings changed", error: "x", secret: "y" }, { status: 409 }));
+		const res = await run(upload(), new AbortController().signal, streamOf([new Uint8Array(4)]));
+		assert.equal(res.status, 409);
+		assert.deepEqual(await json(res), { message: "Dictation settings changed" });
+		const odd = fixture(() => Response.json({ other: 1 }));
+		const bad = await odd.run(upload(), new AbortController().signal, streamOf([new Uint8Array(4)]));
+		assert.equal(bad.status, 502);
+	});
+
+	it("reports an upload the app timed out on as 408", async () => {
+		const { run } = fixture((call) => (call.url.includes("/api/stt/transcribe/") ? new Response(null, { status: 408 }) : undefined));
+		const res = await run(upload(), new AbortController().signal, streamOf([new Uint8Array(4)]));
+		assert.equal(res.status, 408);
+	});
+
+	const refused: [string, Omit<ReqMessage, "type" | "id">, ReadableStream<Uint8Array> | undefined][] = [
+		["deepgram engine", upload("deepgram"), streamOf([new Uint8Array(2)])],
+		["unknown engine", upload("whisperx"), streamOf([new Uint8Array(2)])],
+		["local path", upload("local"), streamOf([new Uint8Array(2)])],
+		["wrong content type", upload("custom", { headers: { "content-type": "application/json", "x-dictation-config": CONFIG } }), streamOf([new Uint8Array(2)])],
+		["missing header", upload("custom", { headers: { "content-type": "application/octet-stream" } }), streamOf([new Uint8Array(2)])],
+		["long header", upload("custom", { headers: { "content-type": "application/octet-stream", "x-dictation-config": "a".repeat(8193) } }), streamOf([new Uint8Array(2)])],
+		["GET", { ...upload(), method: "GET" }, undefined],
+		["PUT", { ...upload(), method: "PUT" }, streamOf([new Uint8Array(2)])],
+		["query", upload("custom", { path: "/api/stt/transcribe/custom?x=1" }), streamOf([new Uint8Array(2)])],
+		["no audio", upload(), undefined],
+		["custom key", { method: "GET", path: "/api/stt/custom-key" }, undefined],
+		["custom key write", { method: "PUT", path: "/api/stt/custom-key", body: body({ key: "k" }) }, undefined],
+		["local model", { method: "POST", path: "/api/stt/local/model" }, undefined],
+		["token POST", { method: "POST", path: "/api/stt/token" }, undefined],
+		["dictation settings write", { method: "PUT", path: "/api/settings/dictation", body: body({ engine: "groq" }) }, undefined],
+		["settings query", { method: "GET", path: "/api/settings?x=1" }, undefined],
+		["key write", { method: "PUT", path: "/api/keys/OPENAI_API_KEY", body: body({ key: "k" }) }, undefined],
+		["models refresh", { method: "POST", path: "/api/models" }, undefined],
+		["streamed chat input", { method: "POST", path: "/api/chat" }, streamOf([new Uint8Array(2)])],
+		["streamed tutor settings", { method: "PUT", path: `/api/chats/${T}/settings` }, streamOf([new Uint8Array(2)])],
+		["streamed GET", { method: "GET", path: "/api/models" }, streamOf([new Uint8Array(2)])],
+		["streamed stub", { method: "GET", path: "/api/themes" }, streamOf([new Uint8Array(2)])],
+	];
+	for (const [name, req, stream] of refused) {
+		it(`refuses ${name} without sending anything to the app`, async () => {
+			const { run, proxied } = fixture();
+			const res = await run(req, new AbortController().signal, stream);
+			assert.ok(res.status === 403 || res.status === 400, `status ${res.status}`);
+			assert.deepEqual(proxied(), []);
+		});
+	}
 });

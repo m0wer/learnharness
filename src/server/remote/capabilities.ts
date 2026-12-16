@@ -1,3 +1,4 @@
+import { DICTATION_ENGINES, isDictationEngineId } from "../../core/dictation.ts";
 import { ChatInputError, parseChatInput, parseDismissInput, parseUserSteerInput } from "../../core/input-events.ts";
 import { parseSideAskInput, parseSideOpenInput, SideChatInputError } from "../../core/side-chat.ts";
 import { BUILTIN_THEMES } from "../../core/themes.ts";
@@ -60,9 +61,10 @@ const notFound = () => new Reply(404, { error: "Not found." });
 const badRequest = (message: string) => new Reply(400, { error: message });
 
 type Shape = { type: "raw" } | { type: "json"; project: (value: unknown) => unknown } | { type: "events"; chatId: string };
+type Audio = { config: string; body: ReadableStream<Uint8Array> };
 type Plan =
 	| { kind: "reply"; status: number; json: unknown }
-	| { kind: "proxy"; method: string; target: string; body?: string; sse?: boolean; shape: Shape };
+	| { kind: "proxy"; method: string; target: string; body?: string; audio?: Audio; sse?: boolean; shape: Shape };
 
 const RAW: Shape = { type: "raw" };
 
@@ -73,8 +75,12 @@ const STUBS: Record<string, unknown> = {
 		chatgpt: { available: false, pending: false, allowBackgroundUse: false, activeId: null, accounts: [], error: null },
 		native: [],
 	},
-	settings: { settings: null, dictationEngine: null },
 };
+
+const DICTATION_CONFIG_MAX = 8192;
+const DICTATION_SECTION_KEYS = ["engine", "language", "customBaseUrl", "customModel", "groqModel"];
+const PHONE_KEY_IDS = new Set(["OPENAI_API_KEY", "GROQ_API_KEY"]);
+const BATCH_ENGINES = new Set<string>(DICTATION_ENGINES.map((engine) => engine.id).filter((id) => id !== "deepgram"));
 
 function isObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -146,14 +152,20 @@ function upstreamTarget(segments: string[], query = ""): string {
 
 const tutorCaches = new WeakMap<typeof fetch, Map<string, { at: number; id: Promise<string | null> }>>();
 
-type Ctx = { origin: string; secret: string; signal: AbortSignal; fetchImpl: typeof fetch };
+type Ctx = { origin: string; secret: string; signal: AbortSignal; fetchImpl: typeof fetch; body?: ReadableStream<Uint8Array> };
 
-function upstream(ctx: Ctx, method: string, target: string, extra: { body?: string; accept?: string; lastEventId?: string } = {}): Promise<Response> {
+function upstream(ctx: Ctx, method: string, target: string, extra: { body?: string; audio?: Audio; accept?: string; lastEventId?: string } = {}): Promise<Response> {
 	const headers: Record<string, string> = { [DESKTOP_HEADER]: ctx.secret };
 	if (extra.body !== undefined) headers["content-type"] = "application/json";
+	if (extra.audio) {
+		headers["content-type"] = "application/octet-stream";
+		headers["x-dictation-config"] = extra.audio.config;
+	}
 	if (extra.accept) headers.accept = extra.accept;
 	if (extra.lastEventId) headers["last-event-id"] = extra.lastEventId;
-	return ctx.fetchImpl(ctx.origin + target, { method, headers, body: extra.body, redirect: "manual", signal: ctx.signal });
+	const init: RequestInit & { duplex?: "half" } = { method, headers, body: extra.audio?.body ?? extra.body, redirect: "manual", signal: ctx.signal };
+	if (extra.audio) init.duplex = "half";
+	return ctx.fetchImpl(ctx.origin + target, init);
 }
 
 async function lookupTutor(ctx: Ctx): Promise<string | null> {
@@ -222,6 +234,91 @@ const modelCatalogShape: Shape = {
 		};
 	},
 };
+
+function sectionOf(value: unknown, keys: readonly string[]): Record<string, unknown> | undefined {
+	return isObject(value) ? pick(value, keys) : undefined;
+}
+
+function strongSlot(models: unknown): Record<string, unknown> | undefined {
+	const slot = isObject(models) && isObject(models.strong) ? models.strong : undefined;
+	if (!slot) return undefined;
+	const model = sectionOf(slot.model, ["provider", "id"]);
+	return { ...pick(slot, ["thinkingLevel"]), ...(model ? { model } : {}) };
+}
+
+const settingsShape: Shape = {
+	type: "json",
+	project: (value) => {
+		const source = isObject(value) ? value : {};
+		const saved = isObject(source.settings) ? source.settings : null;
+		const dictationEngine = source.dictationEngine;
+		const engine = dictationEngine === null || isDictationEngineId(dictationEngine) ? { dictationEngine } : {};
+		if (!saved) return { settings: null, ...engine };
+		const dictation = sectionOf(saved.dictation, DICTATION_SECTION_KEYS);
+		const strong = strongSlot(saved.models);
+		const graph = sectionOf(saved.graph, ["enabled", "extractionChunkTokens"]);
+		return {
+			settings: {
+				...pick(saved, ["version"]),
+				...(dictation ? { dictation } : {}),
+				...(strong ? { models: { strong } } : {}),
+				...(graph ? { graph } : {}),
+			},
+			...engine,
+		};
+	},
+};
+
+const keysShape: Shape = {
+	type: "json",
+	project: (value) => {
+		const keys = isObject(value) && Array.isArray(value.keys) ? value.keys : [];
+		return {
+			keys: keys
+				.filter((key) => isObject(key) && typeof key.id === "string" && PHONE_KEY_IDS.has(key.id))
+				.map((key) => ({ id: (key as Record<string, unknown>).id, present: (key as Record<string, unknown>).present === true })),
+		};
+	},
+};
+
+const sttLocalShape: Shape = {
+	type: "json",
+	project: (value) => ({ model: sectionOf(isObject(value) ? value.model : undefined, ["state"]) ?? {} }),
+};
+
+const sttTokenShape = project(["token", "message"]);
+
+const transcriptShape: Shape = {
+	type: "json",
+	project: (value) => {
+		const reply = pick(value, ["text"]);
+		if (typeof reply.text !== "string") throw new Reply(502, { error: "Unexpected reply from the app." });
+		return reply;
+	},
+};
+
+function audioBody(ctx: Ctx, request: ReqMessage): ReadableStream<Uint8Array> {
+	if (ctx.body) return ctx.body;
+	if (request.body === undefined || request.body === "") throw badRequest("Audio is required.");
+	let bytes: Uint8Array;
+	try {
+		bytes = decodeB64u(request.body);
+	} catch {
+		throw badRequest("The body is not valid.");
+	}
+	return new Response(bytes as Uint8Array<ArrayBuffer>).body!;
+}
+
+function planStt(ctx: Ctx, request: ReqMessage, segments: string[], query: string): Plan {
+	const [, , name, engine] = segments;
+	if (query) throw refuse();
+	if (request.method === "GET" && segments.length === 3 && name === "local") return proxy("GET", "/api/stt/local", sttLocalShape);
+	if (request.method === "GET" && segments.length === 3 && name === "token") return proxy("GET", "/api/stt/token", sttTokenShape);
+	if (request.method !== "POST" || segments.length !== 4 || name !== "transcribe" || !BATCH_ENGINES.has(engine!)) throw refuse();
+	const config = request.headers?.["x-dictation-config"];
+	if (request.headers?.["content-type"] !== "application/octet-stream" || !config || config.length > DICTATION_CONFIG_MAX) throw badRequest("Unexpected recording request.");
+	return { kind: "proxy", method: "POST", target: `/api/stt/transcribe/${engine}`, audio: { config, body: audioBody(ctx, request) }, shape: transcriptShape };
+}
 
 function modelString(value: unknown): string {
 	if (typeof value !== "string" || value.length === 0 || value.length > MODEL_FIELD_MAX) throw badRequest("Unexpected body.");
@@ -357,11 +454,14 @@ async function plan(ctx: Ctx, request: ReqMessage): Promise<Plan> {
 	const { method } = request;
 	const root = segments[1]!;
 	if (!DENIED_ROOTS.has(root)) throw notFound();
-	if (root in STUBS || root === "models") {
+	if (root in STUBS || root === "models" || root === "settings" || root === "keys") {
 		if (method !== "GET" || segments.length !== 2 || query) throw refuse();
 		if (root === "models") return proxy("GET", "/api/models", modelCatalogShape);
+		if (root === "settings") return proxy("GET", "/api/settings", settingsShape);
+		if (root === "keys") return proxy("GET", "/api/keys", keysShape);
 		return { kind: "reply", status: 200, json: STUBS[root] };
 	}
+	if (root === "stt") return planStt(ctx, request, segments, query);
 	if (root === "chats") return planChat(ctx, request, segments, query);
 	if (root === "chat") {
 		if (segments.length !== 2 || query || method !== "POST") throw refuse();
@@ -408,7 +508,7 @@ async function readBounded(body: ReadableStream<Uint8Array> | null): Promise<str
 	return utf8Decode(Buffer.concat(chunks));
 }
 
-async function projectJson(response: Response, shape: Extract<Shape, { type: "json" }>): Promise<RemoteResponse> {
+async function projectJson(response: Response, shape: Extract<Shape, { type: "json" }>, errorKeys: readonly string[]): Promise<RemoteResponse> {
 	const text = await readBounded(response.body);
 	let value: unknown;
 	try {
@@ -416,7 +516,7 @@ async function projectJson(response: Response, shape: Extract<Shape, { type: "js
 	} catch {
 		throw new Reply(502, { error: "Unexpected reply from the app." });
 	}
-	if (!response.ok) return reply(response.status, pick(value, ["error", "code"]));
+	if (!response.ok) return reply(response.status, pick(value, errorKeys));
 	return reply(response.status, shape.project(value));
 }
 
@@ -473,14 +573,20 @@ function filterEvents(body: ReadableStream<Uint8Array>, chatId: string): Readabl
 const defaultFetch: typeof fetch = (input, init) => fetch(input, init);
 
 export const executeRemoteRequest: RemoteExecutor = async (request, options) => {
-	const ctx: Ctx = { origin: options.origin, secret: options.secret, signal: options.signal, fetchImpl: options.fetchImpl ?? defaultFetch };
+	const ctx: Ctx = { origin: options.origin, secret: options.secret, signal: options.signal, fetchImpl: options.fetchImpl ?? defaultFetch, body: options.body };
+	const messageErrors = typeof request.path === "string" && request.path.startsWith("/api/stt/");
 	try {
 		const chosen = await plan(ctx, request);
+		if (options.body && !(chosen.kind === "proxy" && chosen.audio)) {
+			void options.body.cancel().catch(() => undefined);
+			throw badRequest("This request takes no body.");
+		}
 		if (chosen.kind === "reply") return reply(chosen.status, chosen.json);
 		const accept = request.headers?.accept;
 		const lastEventId = request.headers?.["last-event-id"];
 		const response = await upstream(ctx, chosen.method, chosen.target, {
 			body: chosen.body,
+			audio: chosen.audio,
 			accept: accept !== undefined && ACCEPT.has(accept) ? accept : undefined,
 			lastEventId: chosen.sse && lastEventId !== undefined && EVENT_ID.test(lastEventId) ? lastEventId : undefined,
 		});
@@ -488,9 +594,13 @@ export const executeRemoteRequest: RemoteExecutor = async (request, options) => 
 			await response.body?.cancel();
 			return reply(502, { error: "Unexpected reply from the app." });
 		}
+		if (chosen.audio && response.status === 408) {
+			await response.body?.cancel();
+			throw new Reply(408, { error: "The upload took too long." });
+		}
 		if (chosen.target === "/api/chats" && chosen.method === "POST") forgetTutor(ctx);
 		const contentType = response.headers.get("content-type");
-		if (chosen.shape.type === "json") return await projectJson(response, chosen.shape);
+		if (chosen.shape.type === "json") return await projectJson(response, chosen.shape, messageErrors ? ["message"] : ["error", "code"]);
 		if (chosen.shape.type === "events") {
 			if (!response.ok || !response.body) return reply(response.status, { error: "Events are unavailable." });
 			return { status: response.status, contentType, body: filterEvents(response.body, chosen.shape.chatId) };

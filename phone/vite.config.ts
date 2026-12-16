@@ -19,7 +19,19 @@ const shimmed = new Map([
 	["components/settings/settings-dialog.tsx", "src/shims/settings-dialog.tsx"],
 	["components/plugin-icon.tsx", "src/shims/plugin-icon.tsx"],
 	["components/setup-dialog.tsx", "src/shims/setup-dialog.tsx"],
+	["components/dictation-engines.ts", "src/shims/dictation-engines.ts"],
 ].map(([from, to]) => [path.join(repo, from!), path.join(here, to!)]));
+
+const WORKLET_FILE = "worklets/pcm-capture.js";
+const WORKLET_LITERAL = `"/${WORKLET_FILE}"`;
+
+function rebaseWorklet(code: string): string {
+	const found = code.split(WORKLET_LITERAL).length - 1;
+	if (found !== 1) {
+		throw new Error(`phone build: components/dictation.tsx changed shape, expected exactly one ${WORKLET_LITERAL} string (found ${found}). Update phone/vite.config.ts.`);
+	}
+	return code.replace(WORKLET_LITERAL, "`${import.meta.env.BASE_URL}" + WORKLET_FILE + "`");
+}
 
 const SHELL_MODULES = ["phone/src/main.ts", "phone/src/start.tsx", "phone/src/paired-app.tsx"];
 
@@ -33,11 +45,11 @@ function phoneShell(): Plugin {
 			if (!importer || !/^[@./]/.test(source)) return null;
 			const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
 			const shim = resolved && shimmed.get(resolved.id.split("?")[0]!);
-			return shim ?? null;
+			return shim && shim !== importer.split("?")[0] ? shim : null;
 		},
 		transform: {
-			filter: { id: /components\/artifacts\/demo-card\.tsx$/ },
-			handler: (code) => swapDemoIframe(code),
+			filter: { id: /components\/(?:artifacts\/demo-card|dictation)\.tsx$/ },
+			handler: (code, id) => (id.endsWith("dictation.tsx") ? rebaseWorklet(code) : swapDemoIframe(code)),
 		},
 		transformIndexHtml: {
 			order: "pre",
@@ -46,7 +58,7 @@ function phoneShell(): Plugin {
 		generateBundle(_, bundle) {
 			const chunks = Object.values(bundle).filter((f) => f.type === "chunk");
 			const byName = new Map(chunks.map((c) => [c.fileName, c]));
-			const precache = new Set(["./", "index.html", "manifest.webmanifest", "demo-frame.html", "icons/icon-192.png", "icons/icon-512.png"]);
+			const precache = new Set(["./", "index.html", "manifest.webmanifest", "demo-frame.html", "icons/icon-192.png", "icons/icon-512.png", WORKLET_FILE]);
 			const needed = (file: string) => !/\.(woff|ttf)$/.test(file) || file.includes("cmunbx");
 			const visit = (name: string) => {
 				const chunk = byName.get(name);
@@ -56,6 +68,7 @@ function phoneShell(): Plugin {
 				for (const file of [...(chunk.viteMetadata?.importedCss ?? []), ...(chunk.viteMetadata?.importedAssets ?? [])]) if (needed(file)) precache.add(file);
 			};
 			for (const chunk of chunks) if (chunk.isEntry || SHELL_MODULES.some((m) => chunk.facadeModuleId?.endsWith(m))) visit(chunk.fileName);
+			this.emitFile({ type: "asset", fileName: WORKLET_FILE, source: readFileSync(path.join(repo, "public", WORKLET_FILE)) });
 			const hash = createHash("sha256");
 			for (const name of Object.keys(bundle).sort()) {
 				const file = bundle[name]!;
