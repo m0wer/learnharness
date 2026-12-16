@@ -7,7 +7,7 @@ import { MenuShell } from "@/components/menu-shell";
 import { DeleteFolderDialog, DeleteSessionDialog, folderDeleteCopy, type DeleteDialogCopy } from "@/components/delete-session-dialog";
 import { clearOpeningPrompt } from "@/components/opening-prompt";
 import type { ChatDeleteMode, ThemeMode } from "@/src/core";
-import { DumbbellIcon, FolderPlusIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PlusIcon, SearchIcon, SettingsIcon } from "lucide-react";
+import { DumbbellIcon, FolderPlusIcon, GraduationCapIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PlusIcon, SearchIcon, SettingsIcon } from "lucide-react";
 import { ActivitySection } from "@/components/activity-dock";
 import { CoverageMenuBlock } from "@/components/extraction-coverage";
 import { LhMark } from "@/components/lh-mark";
@@ -109,10 +109,24 @@ declare global {
 	}
 }
 
-const SidebarContext = createContext<{ open: boolean; requestedOpen: boolean; toggle: () => void }>({
+/*
+ * Phone width (below Tailwind's sm, mirrored by the narrow block in
+ * app/globals.css): the sidebar is an overlay drawer instead of an inline
+ * column, so the page never gets squeezed. The drawer is transient: closed
+ * on load, closed again on any selection, and never persisted. `open`
+ * stays false for layout consumers (header toggle slot, graph rail) so
+ * the page lays out as "sidebar closed"; only the drawer itself reads
+ * `drawerOpen`.
+ */
+export const MOBILE_QUERY = "(max-width: 639px)";
+
+const SidebarContext = createContext<{ open: boolean; requestedOpen: boolean; toggle: () => void; mobile: boolean; drawerOpen: boolean; dismiss: () => void }>({
 	open: false,
 	requestedOpen: false,
 	toggle: () => {},
+	mobile: false,
+	drawerOpen: false,
+	dismiss: () => {},
 });
 
 export function useSidebar() {
@@ -134,6 +148,20 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 	const [open, setOpen] = useState(false);
 	const [narrow, setNarrow] = useState(false);
 	const [mounted, setMounted] = useState(false);
+	const [mobile, setMobile] = useState(false);
+	const [drawer, setDrawer] = useState(false);
+
+	useEffect(() => {
+		const query = window.matchMedia?.(MOBILE_QUERY);
+		if (!query) return;
+		const sync = () => {
+			setMobile(query.matches);
+			if (!query.matches) setDrawer(false);
+		};
+		sync();
+		query.addEventListener("change", sync);
+		return () => query.removeEventListener("change", sync);
+	}, []);
 
 	useEffect(() => {
 		// Electron shell detection (merged chrome, 2026-09-17): keys the
@@ -175,7 +203,13 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 		return () => window.removeEventListener("resize", onResize);
 	}, []);
 
+	const dismiss = useCallback(() => setDrawer(false), []);
+
 	const toggle = useCallback(() => {
+		if (mobile) {
+			setDrawer((v) => !v);
+			return;
+		}
 		// Opening while narrow (auto-closed, or the user's own closed-at-
 		// narrow): ask the shell to widen to the threshold — the resize
 		// listener flips `narrow` and the sidebar appears. The preference
@@ -191,7 +225,7 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 			localStorage.setItem(STORAGE_KEY, v ? "0" : "1");
 			return !v;
 		});
-	}, [narrow, open]);
+	}, [mobile, narrow, open]);
 
 	// ⌘B: the global shortcut dispatches kbdEventForAction("toggle-sidebar")
 	// and the context answers on exactly that name — the shared spelling
@@ -207,9 +241,9 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 	}, [toggle]);
 
 	return (
-		<SidebarContext.Provider value={{ open: open && !narrow, requestedOpen: open, toggle }}>
+		<SidebarContext.Provider value={{ open: open && !narrow && !mobile, requestedOpen: open, toggle, mobile, drawerOpen: mobile && drawer, dismiss }}>
 			{/* transitions gated on mount: no slide-in flash on page load */}
-			<div className={cn("flex h-dvh", mounted && "[&_.sidebar-motion]:transition-[width,margin,opacity]")}>{children}</div>
+			<div className={cn("lh-app-shell flex h-dvh", mounted && "[&_.sidebar-motion]:transition-[width,margin,opacity]")}>{children}</div>
 		</SidebarContext.Provider>
 	);
 }
@@ -306,7 +340,7 @@ export function timeAgo(iso: string, now = new Date()): string {
 function sessionMeta(chat: ChatListItem): string {
 	if (chat.compacting) return `Compacting context · ${timeAgo(chat.updatedAt)}`;
 	if (chat.pendingQuestion) return `Waiting for input · ${timeAgo(chat.updatedAt)}`;
-	if ((chat.kind ?? "teach") === "practice" && chat.pendingProblem) {
+	if (chat.pendingProblem && (chat.kind === "practice" || chat.kind === "tutor")) {
 		return `Problem waiting · ${timeAgo(chat.updatedAt)}`;
 	}
 	if (chat.busy) return "Working…";
@@ -429,10 +463,74 @@ export function RenameRow({ chat, onCommit, onCancel, depth = 0, compact = false
 export type SessionKindFilter = "teach" | "all" | "practice";
 const KIND_FILTER_KEY = "lh:session-kind-filter";
 
+/** The Teaching and Practice filters match their own kind exactly, so the
+ *  tutor conversation (reached by the permanent Tutor link) never doubles
+ *  up in either list. All keeps every session, tutor included, so it
+ *  stays deletable from the list. */
+export function sessionKindInclude(filter: SessionKindFilter): ((chat: ChatListItem) => boolean) | undefined {
+	return filter === "all" ? undefined : (chat) => (chat.kind ?? "teach") === filter;
+}
+
+export const TUTOR_PATH = "/tutor";
+
+/** The permanent door to the tutor conversation: outside the kind filters
+ *  and above the create buttons, so it is one tap away on every page. */
+export function TutorLink({ active, onNavigate }: { active: boolean; onNavigate: () => void }) {
+	return (
+		<div className="mx-3 mb-2 shrink-0">
+			<Link
+				href={TUTOR_PATH}
+				data-testid="sidebar-tutor"
+				aria-current={active ? "page" : undefined}
+				onClick={onNavigate}
+				className={cn(
+					"flex min-w-0 w-full items-center gap-2 rounded-md border border-border/60 px-3 py-2 text-sm font-medium text-foreground transition-colors hover:bg-accent",
+					active && "bg-accent",
+				)}
+			>
+				<GraduationCapIcon className="size-4 shrink-0" />
+				<span className="min-w-0 truncate">Tutor</span>
+			</Link>
+		</div>
+	);
+}
+
+/** Desktop: the inline, width-animated column. Phone width: a fixed overlay
+ *  drawer over the page (padded by the safe areas) with a tap-to-dismiss
+ *  backdrop; closed, it takes no layout space at all. */
+export function SidebarFrame({ open, mobile, onDismiss, children }: { open: boolean; mobile: boolean; onDismiss: () => void; children: React.ReactNode }) {
+	return (
+		<>
+			{mobile && open && (
+				<button
+					type="button"
+					aria-label="Close sidebar"
+					data-testid="sidebar-backdrop"
+					onClick={onDismiss}
+					className="fixed inset-0 z-40 bg-background/80"
+				/>
+			)}
+			<aside
+				data-testid="sidebar-frame"
+				data-mobile={mobile ? "true" : undefined}
+				className={cn(
+					mobile
+						? cn("fixed inset-y-0 left-0 z-50 w-[min(20rem,85vw)] overflow-hidden pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pt-[env(safe-area-inset-top)] shadow-xl", !open && "hidden")
+						: cn("sidebar-motion shrink-0 overflow-hidden duration-200", open ? "w-72" : "w-0"),
+				)}
+				aria-hidden={!open}
+			>
+				{children}
+			</aside>
+		</>
+	);
+}
+
 function SessionsSidebar() {
 	const { appearance: { compactSessionList } } = useAppearance();
 	const interactions = useInteractionLayers();
-	const { open, toggle } = useSidebar();
+	const { open: inlineOpen, toggle, mobile, drawerOpen, dismiss } = useSidebar();
+	const open = mobile ? drawerOpen : inlineOpen;
 	const [chats, setChats] = useState<ChatListItem[] | null>(null);
 	const [query, setQuery] = useState("");
 	const [kindFilter, setKindFilter] = useState<SessionKindFilter>("all");
@@ -453,8 +551,14 @@ function SessionsSidebar() {
 	   message is sent (and that message becomes its title). Search: a
 	   client-side filter over the poll snapshot — no server round trip. */
 	const newSession = useCallback(() => {
+		dismiss();
 		router.push("/chat/new");
-	}, [router]);
+	}, [dismiss, router]);
+
+	// Any navigation, however it started, leaves the phone drawer closed.
+	useEffect(() => {
+		dismiss();
+	}, [pathname, dismiss]);
 
 	/* FUZZY (owner round 8, 2026-10-05): subsequence match ranked by
 	 * fuzzyScore — prefix beats word-boundary beats scattered. FOLDERS
@@ -485,8 +589,7 @@ function SessionsSidebar() {
 	}, [searching, query, openFolders, setFolderOpen]);
 	const tree = useMemo(() => {
 		if (!chats) return null;
-		const include = kindFilter === "all" ? undefined : (c: ChatListItem) => (c.kind ?? "teach") === kindFilter;
-		return buildSessionTree(chats, organization, { query, include });
+		return buildSessionTree(chats, organization, { query, include: sessionKindInclude(kindFilter) });
 	}, [chats, kindFilter, organization, query]);
 	const rows = useMemo(() => tree && flattenSessionTree(tree, isFolderOpen), [tree, isFolderOpen]);
 	// The keyboard walk follows the visible session rows in tree order.
@@ -791,6 +894,7 @@ function SessionsSidebar() {
 							kbdSelected={kbdId === c.id}
 							onOpen={() => {
 								setKbdIndex(null);
+								dismiss();
 								router.push(`/chat/${c.id}`);
 							}}
 							onContextMenu={(e) => openContext(e, c)}
@@ -837,11 +941,8 @@ function SessionsSidebar() {
 	});
 
 	return (
-		<aside
-			className={cn("sidebar-motion shrink-0 overflow-hidden duration-200", open ? "w-72" : "w-0")}
-			aria-hidden={!open}
-		>
-			<div className="flex h-full w-72 flex-col border-r bg-background">
+		<SidebarFrame open={open} mobile={mobile} onDismiss={dismiss}>
+			<div className={cn("flex h-full flex-col border-r bg-background", mobile ? "w-full" : "w-72")}>
 				{/* LH wordmark — the owner's header; close toggle sits at the edge.
 				    Merged chrome (2026-09-17): in Electron this band is the
 				    window's drag surface and starts after the traffic lights
@@ -865,6 +966,7 @@ function SessionsSidebar() {
 						<Link
 							href="/"
 							aria-label="Home"
+							onClick={dismiss}
 							className="lh-no-drag flex size-9 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-accent hover:text-accent-foreground dark:hover:bg-accent/50"
 						>
 							<LhMark className="size-6" />
@@ -883,6 +985,8 @@ function SessionsSidebar() {
 					</Hint>
 				</div>
 
+				<TutorLink active={pathname === TUTOR_PATH || pathname.startsWith(`${TUTOR_PATH}/`)} onNavigate={dismiss} />
+
 				{/* Core doors always lead explicit plugin sidebar placements. */}
 				<PluginSidebarActions>
 					<button
@@ -900,7 +1004,10 @@ function SessionsSidebar() {
 						type="button"
 						data-testid="new-session-practice"
 						title="Practice"
-						onClick={() => router.push("/chat/new?mode=practice")}
+						onClick={() => {
+							dismiss();
+							router.push("/chat/new?mode=practice");
+						}}
 						className="flex min-w-0 w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-xs uppercase tracking-wider text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 					>
 						<DumbbellIcon className="size-3 shrink-0" />
@@ -958,6 +1065,7 @@ function SessionsSidebar() {
 									const target = shown![kbdIndex !== null && kbdIndex < n ? kbdIndex : 0];
 									if (!target) return;
 									e.preventDefault();
+									dismiss();
 									router.push(`/chat/${target.id}`);
 									setKbdIndex(null);
 									e.currentTarget.blur();
@@ -1064,7 +1172,10 @@ function SessionsSidebar() {
 						<Hint label="Settings" action="open-settings" side="right">
 							<button
 								type="button"
-								onClick={() => openSettings()}
+								onClick={() => {
+									dismiss();
+									openSettings();
+								}}
 								data-testid="settings-entry"
 								className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs uppercase tracking-wider text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 							>
@@ -1137,7 +1248,7 @@ function SessionsSidebar() {
 						>
 							Delete…
 						</button>
-						{chats?.some((c) => c.id === ctxChatId && c.kind !== "practice") && (
+						{chats?.some((c) => c.id === ctxChatId && (c.kind ?? "teach") === "teach") && (
 							<>
 								<div className="my-0.5 border-t border-border/60" aria-hidden="true" />
 								<CoverageMenuBlock chatId={ctxChatId} />
@@ -1205,7 +1316,7 @@ function SessionsSidebar() {
 					}}
 					onDeleted={onFolderDeleted}
 				/>
-			</aside>
+		</SidebarFrame>
 	);
 }
 
