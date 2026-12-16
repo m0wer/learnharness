@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: blob: data:; style-src 'unsafe-inline' https: data: blob:; img-src data: blob:; font-src https: data:; media-src data: blob:; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Demo</title>
+</head>
+<body>
+<script>
+addEventListener("message", function (event) {
+	var data = event.data;
+	if (event.source !== parent || !data || data.type !== "demo-load" || typeof data.html !== "string") return;
+	document.open();
+	document.write(data.html);
+	document.close();
+});
+</script>
+</body>
+</html>
