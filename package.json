@@ -95,6 +95,7 @@
 		"@types/react": "^19.2.18",
 		"@types/react-dom": "^19.2.4",
 		"@types/turndown": "^5.0.6",
+		"@types/ws": "^8.18.2",
 		"@typescript-eslint/parser": "^8.68.0",
 		"concurrently": "^10.0.5",
 		"electron": "^44.9.3",
@@ -104,6 +105,7 @@
 		"eslint-plugin-import": "^2.32.0",
 		"tailwindcss": "^4.3.3",
 		"tsx": "^4.19.0",
-		"typescript": "^5.6.0"
+		"typescript": "^5.6.0",
+		"ws": "^8.23.0"
 	}
 }
