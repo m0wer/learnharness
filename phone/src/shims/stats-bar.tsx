@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type RefObject } from "react";
 import { ArrowRightIcon, CornerDownLeftIcon, SquareIcon } from "lucide-react";
 import { ANTIGRAVITY_PROVIDER, CLAUDE_CODE_PROVIDER, subscriptionLabels } from "@/src/core";
 import { planCostLabel } from "@/components/usage-format";
 import { ModelControl, catalogLimits, useModelCatalog } from "@/components/model-picker";
 import { contextLimitForModel, formatContextMeasurement, type StatsBar as OriginalStatsBar } from "../../../components/stats-bar.tsx";
-import { ABSENT_COMPOSER_SUBMIT, formatElapsed, publishStatsSummary, readComposerSubmit, readDictationSlot, submitComposer, type ComposerSubmit, type DictationView } from "../stats-state";
+import { ABSENT_COMPOSER_SUBMIT, clearNotice, dismissNotice, formatElapsed, getNotice, getUploadStatus, publishStatsSummary, readComposerSubmit, readDictationSlot, showNotice, submitComposer, subscribeNotice, subscribeUploadStatus, type ComposerSubmit, type DictationView } from "../stats-state";
 
 export * from "../../../components/stats-bar.tsx";
 
@@ -89,10 +89,17 @@ export function StatsBar({ turns, contextTokens = null, cliContextWindow = null,
 	const { recording, error } = useDomSnapshot(slotRef, ownRoot, readDictationSlot, NO_DICTATION, DICTATION_ATTRIBUTES);
 	const elapsed = useElapsed(recording);
 	const idleOnly = recording ? "hidden" : "";
+	const notice = useSyncExternalStore(subscribeNotice, getNotice, getNotice);
+	const uploadStatus = useSyncExternalStore(subscribeUploadStatus, getUploadStatus, getUploadStatus);
+	useEffect(() => {
+		showNotice("dictation", error);
+		return () => clearNotice("dictation");
+	}, [error]);
 
 	return (
 		<div ref={hostRef} data-testid="stats-bar" data-recording={recording ? "" : undefined} className="lh-phone-stats pointer-events-auto flex flex-col gap-1.5 px-2 pt-1.5 text-xs text-muted-foreground">
-			{error && <p role="alert" data-testid="phone-dictation-error" className="rounded-md border border-destructive/40 px-3 py-2 text-sm leading-5 text-destructive [overflow-wrap:anywhere]">{error}</p>}
+			{notice && <button type="button" role="alert" data-testid={notice.source === "dictation" ? "phone-dictation-error" : "phone-notice"} onClick={dismissNotice} className="min-h-11 w-full rounded-md border border-destructive/40 px-3 py-2 text-left text-sm leading-5 text-destructive [overflow-wrap:anywhere]">{notice.text}</button>}
+			{uploadStatus && <p role="status" data-testid="phone-upload-status" className="px-1 text-sm leading-5 text-foreground [overflow-wrap:anywhere]">{uploadStatus}</p>}
 			<div data-testid="phone-row" className="flex min-w-0 items-center gap-1.5">
 				<div ref={slotRef} className={recording ? "flex min-w-0 flex-1 items-center" : "shrink-0"}>{dictationSlot}</div>
 				{recording && <span data-testid="phone-dictation-timer" className="shrink-0 pr-2 text-sm tabular-nums text-foreground">{formatElapsed(elapsed)}</span>}

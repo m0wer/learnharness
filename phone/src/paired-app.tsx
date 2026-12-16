@@ -5,6 +5,7 @@ import { installTransport } from "./remote/transport";
 import { STATUS_BODY, STATUS_LABEL } from "./messages";
 import { TutorScreen } from "./tutor";
 import { TopBar } from "./top-bar";
+import { setPhoneOnline } from "./stats-state";
 
 export default function PairedApp({ identity, store, onUnpaired }: { identity: PhoneIdentity; store: IdentityStore; onUnpaired: (removed: boolean) => void }) {
 	const [connection, setConnection] = useState<PhoneConnection | null>(null);
@@ -32,6 +33,11 @@ export default function PairedApp({ identity, store, onUnpaired }: { identity: P
 			uninstall();
 		};
 	}, [identity, store]);
+
+	useEffect(() => {
+		setPhoneOnline(state.status === "online");
+		return () => setPhoneOnline(false);
+	}, [state.status]);
 
 	useEffect(() => {
 		if (state.status !== "revoked") return;

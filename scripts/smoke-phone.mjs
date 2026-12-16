@@ -532,6 +532,87 @@ try {
 		pass("11 dictation: 6 s recorded, transcript in composer", `${(upload.wavBytes / 32_000).toFixed(1)} s of audio, ${total} ms from start to text`);
 	}
 
+	// Scenario 11a: attach uploads files to the computer and their references land in the composer.
+	{
+		const files = path.join(scratch, "pick");
+		fs.mkdirSync(files);
+		const pdf = Buffer.concat([Buffer.from("%PDF-1.4\n"), randomBytes(70_000), Buffer.from("\n%%EOF\n")]);
+		const text = Buffer.from("Plain notes for the tutor.\nSecond line \u2615.\n");
+		fs.writeFileSync(path.join(files, "lecture.pdf"), pdf);
+		fs.writeFileSync(path.join(files, "notes.txt"), text);
+		fs.writeFileSync(path.join(files, "huge.bin"), Buffer.alloc(21 * 1024 * 1024, 7));
+		fs.writeFileSync(path.join(files, "slow.bin"), randomBytes(1_500_000));
+		const attachShots = process.env.PHONE_ATTACH_SHOTS;
+		if (attachShots) fs.mkdirSync(attachShots, { recursive: true });
+		const saveShot = async (name) => {
+			await shot(name);
+			if (attachShots) await page.screenshot({ path: path.join(attachShots, `${name}.png`) });
+		};
+		const attach = '[data-testid="phone-attach"]';
+		const chips = () => page.$$eval('[data-testid="composer"] [contenteditable=true] [role=img]', (elements) => elements.map((element) => element.getAttribute("aria-label")));
+		const pick = async (...names) => {
+			const [chooser] = await Promise.all([page.waitForFileChooser(), page.tap(attach)]);
+			await chooser.accept(names.map((name) => path.join(files, name)));
+		};
+		const stored = () => {
+			const root = path.join(data, "phone-uploads");
+			if (!fs.existsSync(root)) return [];
+			return fs.readdirSync(root).flatMap((folder) => fs.readdirSync(path.join(root, folder)).map((name) => ({ name, file: path.join(root, folder, name) })));
+		};
+		await waitFor("tutor chat idle", async () => (await tutorRecord()).turnInFlight === false, 30_000);
+		await page.waitForSelector(attach, { visible: true });
+		const box = await page.$eval(attach, (button) => { const rect = button.getBoundingClientRect(); return { width: rect.width, height: rect.height, label: button.getAttribute("aria-label"), inRow: !!button.closest('[data-testid="phone-row"]') }; });
+		assert.deepEqual(box, { width: 44, height: 44, label: "Attach files", inRow: true });
+		assert.equal(await page.$('[data-testid="composer"] [data-testid="attach-files"]'), null, "the desktop attach button must not render on the phone");
+		await saveShot("attach-idle");
+
+		await pick("lecture.pdf", "notes.txt");
+		await page.waitForFunction(() => document.querySelectorAll('[data-testid="composer"] [contenteditable=true] [role=img]').length >= 2, { timeout: 90_000 });
+		const refs = await chips();
+		assert.equal(refs.length, 2, JSON.stringify(refs));
+		assert.ok(refs[0].startsWith("~/") && refs[0].endsWith("/lecture.pdf"), refs[0]);
+		assert.ok(refs[1].startsWith("~/") && refs[1].endsWith("/notes.txt"), refs[1]);
+		const kept = stored();
+		assert.deepEqual(kept.map((entry) => entry.name).sort(), ["lecture.pdf", "notes.txt"]);
+		assert.ok(fs.readFileSync(kept.find((entry) => entry.name === "lecture.pdf").file).equals(pdf), "pdf bytes differ");
+		assert.ok(fs.readFileSync(kept.find((entry) => entry.name === "notes.txt").file).equals(text), "text bytes differ");
+		await page.waitForFunction(() => document.querySelector('[data-testid="phone-attach"]')?.getAttribute("aria-label") === "Attach files");
+		assert.equal(await page.$('[data-testid="phone-upload-status"]'), null, "status line must clear after the uploads");
+		await page.click('[data-testid="composer"] [contenteditable=true]');
+		await page.keyboard.type(" please read these");
+		await page.waitForFunction(() => !document.querySelector('[data-testid="phone-send"]').disabled, { timeout: 5000 });
+		const before = modelServer.requests.length;
+		const echoes = await echoCount();
+		await page.click('[data-testid="phone-send"]');
+		await waitFor("model request with the uploaded references", async () => modelServer.requests.slice(before).some((request) => request.prompt.includes(refs[0]) && request.prompt.includes(refs[1])), 30_000);
+		await waitFor("attachment reply", async () => (await echoCount()) > echoes, 30_000);
+
+		await pick("huge.bin");
+		await page.waitForSelector('[data-testid="phone-notice"]', { visible: true, timeout: 20_000 });
+		assert.equal(await page.$eval('[data-testid="phone-notice"]', (element) => element.innerText), "huge.bin is larger than 20 MB.");
+		assert.equal(stored().some((entry) => entry.name === "huge.bin"), false, "the oversized file must not be uploaded");
+		await saveShot("attach-oversize-notice");
+		await page.tap('[data-testid="phone-notice"]');
+		await page.waitForSelector('[data-testid="phone-notice"]', { hidden: true });
+
+		await pick("slow.bin");
+		await page.waitForSelector(`${attach}[aria-label="Cancel upload"]`, { visible: true, timeout: 20_000 });
+		await page.waitForFunction(() => Number(document.querySelector('[data-testid="phone-attach-progress"]')?.getAttribute("data-fraction")) > 0.05, { timeout: 60_000 });
+		const mid = await page.evaluate(() => ({ status: document.querySelector('[data-testid="phone-upload-status"]')?.textContent ?? "", fraction: Number(document.querySelector('[data-testid="phone-attach-progress"]')?.getAttribute("data-fraction")) }));
+		assert.match(mid.status, /^Uploading slow\.bin \(\d+%\)$/, mid.status);
+		assert.ok(mid.fraction > 0 && mid.fraction < 1, `fraction ${mid.fraction}`);
+		const midLayout = await page.$eval('[data-testid="phone-row"]', (row) => ({ buttons: [...row.querySelectorAll("button")].filter((button) => button.getBoundingClientRect().width > 0).map((button) => { const rect = button.getBoundingClientRect(); return rect.width >= 43.5 && rect.height >= 43.5 && rect.right <= innerWidth + 0.5; }), scroll: document.scrollingElement.scrollHeight <= innerHeight }));
+		assert.ok(midLayout.buttons.every(Boolean) && midLayout.scroll, JSON.stringify(midLayout));
+		await saveShot("attach-uploading");
+		await page.tap(attach);
+		await page.waitForFunction(() => document.querySelector('[data-testid="phone-attach"]')?.getAttribute("aria-label") === "Attach files", { timeout: 20_000 });
+		await waitFor("cancelled upload cleaned up on the computer", async () => !stored().some((entry) => entry.name.startsWith("slow.bin")), 20_000);
+		assert.equal(await page.$('[data-testid="phone-notice"]'), null, "cancelling is not an error");
+		assert.equal((await chips()).length, 0, "a cancelled upload must not add a reference");
+		await clearComposer();
+		pass("11a attach: pdf and text uploaded byte for byte, both chips in the composer, references reach the model, oversized file explained, upload shows progress and cancels cleanly", `${refs[0]}`);
+	}
+
 	// Scenario 11b: phone layout at two screen sizes.
 	{
 		const phoneLayout = () => page.evaluate(() => {
