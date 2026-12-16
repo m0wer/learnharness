@@ -244,7 +244,6 @@ describe("stubs", () => {
 		["/api/plugins", (v: Record<string, unknown>) => Array.isArray(v.plugins) && v.plugins.length === 0 && v.communityEnabled === false],
 		["/api/subscriptions", (v: Record<string, unknown>) => Array.isArray(v.native) && v.native.length === 0],
 		["/api/settings", (v: Record<string, unknown>) => v.settings === null && v.dictationEngine === null],
-		["/api/models", (v: Record<string, unknown>) => Array.isArray(v.models) && v.models.length === 0 && v.defaults === null && Array.isArray(v.providers)],
 	] as const) {
 		it(`${path} answers locally`, async () => {
 			const { run, calls } = fixture();
@@ -254,6 +253,16 @@ describe("stubs", () => {
 			assert.deepEqual(calls, []);
 		});
 	}
+});
+
+describe("model catalog", () => {
+	it("reports the catalog as unavailable so the phone chat never opens model setup", async () => {
+		const { run, calls } = fixture();
+		const res = await run({ method: "GET", path: "/api/models" });
+		assert.equal(res.status, 503);
+		assert.deepEqual(await json(res), { error: "Models are chosen on the computer." });
+		assert.deepEqual(calls, []);
+	});
 });
 
 describe("projections", () => {
