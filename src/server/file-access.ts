@@ -24,7 +24,7 @@ export function fileAccessPolicy(): FileAccessPolicy {
 	const result = readFileAccessSettings();
 	if (!result.ok) return { restricted: true, folders: [], error: result.error };
 	const folders = result.settings.folders.map((folder) => expandFolder(folder));
-	if (fs.existsSync(PHONE_UPLOADS_DIR)) folders.push(PHONE_UPLOADS_DIR);
+	if (fs.existsSync(/* turbopackIgnore: true */ PHONE_UPLOADS_DIR)) folders.push(PHONE_UPLOADS_DIR);
 	return { restricted: result.settings.restricted, folders };
 }
 
