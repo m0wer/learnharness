@@ -101,6 +101,13 @@ describe("Phone settings section", () => {
 		assert.equal(document.querySelector("label[for='" + q("phone-app-url")!.id + "']")?.textContent, "Phone app address");
 	});
 
+	it("discloses that phone attachments are saved on this computer and readable by every chat", async () => {
+		api(status());
+		await mount();
+		assert.equal(q("phone-uploads-note")?.textContent, "Files you attach on your phone are saved to the phone-uploads folder in this app's data folder on this computer. Every chat can read them.");
+		assert.equal(q("phone-uploads-note")?.querySelector("input, button"), null);
+	});
+
 	it("saves field values and the switch sends the current field values", async () => {
 		const { calls, state } = api(status({ enabled: false, connection: "off", relayUrl: "", appUrl: "" }));
 		await mount();

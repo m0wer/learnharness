@@ -28,6 +28,7 @@ const FILE_ACCESS_NOTICE = {
 	unrestricted: "Phone access requires restricted file access. Turn on the restriction in Settings > Agent and choose the folders the Tutor may read.",
 	error: "File access settings could not be read. Fix them in Settings > Agent first.",
 } as const;
+const UPLOADS_NOTE = "Files you attach on your phone are saved to the phone-uploads folder in this app's data folder on this computer. Every chat can read them.";
 const RESET_WARNING = "This deletes this computer's phone identity and all paired phones. Phones must pair again.";
 const INPUT_CLASS = "h-7 w-full min-w-0 rounded-sm border border-border bg-background px-2 font-ui text-xs text-foreground outline-none placeholder:text-muted-foreground/60";
 
@@ -290,6 +291,7 @@ export function PhoneSection({ pollMs = 2000 }: { pollMs?: number }) {
 					onChange={event => setAppUrl(event.target.value)} className={INPUT_CLASS} data-testid="phone-app-url" />
 			</div>
 			<div><Button type="button" size="xs" disabled={busy} data-testid="phone-save" onClick={() => void save(status.enabled)}>Save</Button></div>
+			<p data-testid="phone-uploads-note" className="text-xs text-muted-foreground">{UPLOADS_NOTE}</p>
 
 			<div className="mt-2 flex flex-col gap-3 border-t border-border/60 pt-4">
 				<p className="text-xs uppercase tracking-widest text-muted-foreground">Pair a phone</p>

@@ -19,6 +19,7 @@ import {
 	generateSigningKey,
 	randomBytes,
 	signBrokerProof,
+	utf8Encode,
 	verifyEnrolled,
 	type AppMessage,
 	type Channel,
@@ -35,6 +36,7 @@ const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "lh-remote-connector-data-
 process.env.LH_DATA_DIR = dataDir;
 const { SETTINGS_FILE } = await import("../config.ts");
 const { RemoteAccess, RemoteError } = await import("../src/server/remote/connector.ts");
+const { executeRemoteRequest } = await import("../src/server/remote/capabilities.ts");
 
 function setRestricted(restricted: boolean): void {
 	fs.writeFileSync(SETTINGS_FILE, JSON.stringify({ version: 1, agent: { fileAccess: { restricted, folders: [] } } }));
@@ -959,6 +961,89 @@ describe("remote connector streamed request bodies", () => {
 			await fx.calls[0]?.aborted;
 			await assert.rejects(fx.uploads[0] as Promise<Uint8Array>);
 		});
+	});
+});
+
+describe("remote connector phone uploads", () => {
+	const uploadRoot = () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lh-remote-connector-uploads-"));
+		dirs.push(dir);
+		return { dir, root: path.join(dir, "phone-uploads") };
+	};
+	const uploadFixture = (root: string, home: string, options: Parameters<typeof fixture>[0] = {}) =>
+		fixture({ ...options, access: { executor: (request, executeOptions) => executeRemoteRequest(request, { ...executeOptions, uploads: { root, home } }) } });
+	const uploadReq = (id: number, name: string): AppMessage => ({ type: "req", id, method: "POST", path: `/api/phone/uploads?name=${encodeB64u(utf8Encode(name))}`, stream: true });
+	const leftovers = (root: string) => (fs.existsSync(root) ? fs.readdirSync(root, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()) : []);
+
+	it("stores a file uploaded by the phone and reports it in the probe", async () => {
+		const { dir, root } = uploadRoot();
+		const fx = await uploadFixture(root, dir);
+		try {
+			const session = await (await fx.pairedPhone()).connect(fx.hostSpki);
+			const parts = [chunkBytes(MAX_REQUEST_BODY_BYTES, 1), chunkBytes(5, 2), chunkBytes(MAX_REQUEST_BODY_BYTES, 3)];
+			await session.send(uploadReq(1, "Slides 1.pdf"));
+			for (const part of parts) await session.send(dataMessage(1, part));
+			await session.send({ type: "end", id: 1 });
+			const result = await session.collect(1);
+			assert.equal(result.res.status, 201);
+			const body = JSON.parse(new TextDecoder().decode(result.data)) as { path: string; name: string; size: number };
+			const expected = Buffer.concat(parts);
+			assert.equal(body.name, "Slides 1.pdf");
+			assert.equal(body.size, expected.length);
+			assert.match(body.path, /^~\/phone-uploads\/\d{8}-\d{6}-[0-9a-f]{8}\/Slides 1\.pdf$/);
+			assert.deepEqual(fs.readFileSync(path.join(dir, body.path.slice(2))), expected);
+			await session.send({ type: "req", id: 2, method: "GET", path: "/api/phone/uploads" });
+			const probe = JSON.parse(new TextDecoder().decode((await session.collect(2)).data));
+			assert.deepEqual(probe, { maxFileBytes: MAX_STREAMED_REQUEST_BYTES, maxTotalBytes: 1024 ** 3, maxFiles: 1000, usedBytes: expected.length, fileCount: 1 });
+		} finally {
+			await fx.close();
+		}
+	});
+
+	it("answers 413 past the stream cap and leaves nothing behind", async () => {
+		const { dir, root } = uploadRoot();
+		const fx = await uploadFixture(root, dir, unlimited);
+		try {
+			const session = await (await fx.pairedPhone()).connect(fx.hostSpki);
+			await session.send(uploadReq(1, "huge.bin"));
+			const chunk = new Uint8Array(MAX_REQUEST_BODY_BYTES);
+			const chunks = Math.floor(MAX_STREAMED_REQUEST_BYTES / chunk.length);
+			const tail = MAX_STREAMED_REQUEST_BYTES - chunks * chunk.length;
+			for (let index = 0; index < chunks; index++) {
+				await session.send(dataMessage(1, chunk));
+				if (index % 20 === 0) await sleep(2);
+			}
+			await session.send(dataMessage(1, new Uint8Array(tail)));
+			await session.send(dataMessage(1, new Uint8Array(1)));
+			const result = await session.collect(1);
+			assert.equal(result.res.status, 413);
+			await until(() => fs.existsSync(root) && fs.readdirSync(root).length === 0);
+			assert.deepEqual(leftovers(root), []);
+		} finally {
+			await fx.close();
+		}
+	});
+
+	it("removes the partial file when the phone cancels or the session closes", async () => {
+		const { dir, root } = uploadRoot();
+		const fx = await uploadFixture(root, dir);
+		try {
+			const phone = await fx.pairedPhone();
+			const session = await phone.connect(fx.hostSpki);
+			await session.send(uploadReq(1, "cancelled.bin"));
+			await session.send(dataMessage(1, chunkBytes(100, 1)));
+			await until(() => leftovers(root).length === 1);
+			await session.send({ type: "cancel", id: 1 });
+			await until(() => fs.readdirSync(root).length === 0);
+			await session.send(uploadReq(2, "dropped.bin"));
+			await session.send(dataMessage(2, chunkBytes(100, 1)));
+			await until(() => leftovers(root).length === 1);
+			phone.close();
+			await until(() => fs.readdirSync(root).length === 0);
+			assert.deepEqual(leftovers(root), []);
+		} finally {
+			await fx.close();
+		}
 	});
 });
 
