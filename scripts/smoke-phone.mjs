@@ -1,7 +1,9 @@
 /** End to end proof of the phone path: relay, desktop-mode Next standalone server,
- * and the built phone app in headless Chromium, with a synthetic model server.
+ * and the built phone app in headless Chromium, with a synthetic model server,
+ * a synthetic research sub-agent reply and a synthetic transcription server.
+ * The phone app is built and served under /learnharness/ like GitHub Pages.
  * Needs prebuilt outputs, or pass --build to run `npm run build` and
- * `PHONE_BASE=/ npm run phone:build` first (the script never runs them otherwise).
+ * `PHONE_BASE=/learnharness/ npm run phone:build` first (the script never runs them otherwise).
  * Flags: --build, --keep (keep the scratch dir, which holds shots/ and logs/).
  * The scratch dir is also kept when a scenario fails, so the logs can be read.
  * No model, network or relay outside loopback; owned processes are always stopped. */
@@ -23,6 +25,7 @@ const root = path.resolve(import.meta.dirname, "..");
 const args = new Set(process.argv.slice(2));
 const standalone = path.join(root, ".next/standalone/server.js");
 const phoneDist = path.join(root, "phone/dist");
+const phoneBase = "/learnharness/";
 
 const findChrome = () => {
 	if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
@@ -39,10 +42,11 @@ assert.ok(fs.existsSync(chrome), "Set CHROME_PATH to a local Chrome/Chromium bin
 
 if (args.has("--build")) {
 	execFileSync("npm", ["run", "build"], { cwd: root, stdio: "inherit" });
-	execFileSync("npm", ["run", "phone:build"], { cwd: root, stdio: "inherit", env: { ...process.env, PHONE_BASE: "/" } });
+	execFileSync("npm", ["run", "phone:build"], { cwd: root, stdio: "inherit", env: { ...process.env, PHONE_BASE: phoneBase } });
 }
 assert.ok(fs.existsSync(standalone), "Missing .next/standalone/server.js: run `npm run build` or pass --build");
-assert.ok(fs.existsSync(path.join(phoneDist, "index.html")), "Missing phone/dist: run `PHONE_BASE=/ npm run phone:build` or pass --build");
+assert.ok(fs.existsSync(path.join(phoneDist, "index.html")), `Missing phone/dist: run \`PHONE_BASE=${phoneBase} npm run phone:build\` or pass --build`);
+assert.ok(fs.readFileSync(path.join(phoneDist, "index.html"), "utf8").includes(`${phoneBase}assets/`), `phone/dist was not built for ${phoneBase}: run \`PHONE_BASE=${phoneBase} npm run phone:build\` or pass --build`);
 
 const scratch = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "lh-phone-smoke-"));
 const shots = path.join(scratch, "shots");
@@ -92,7 +96,7 @@ const relayPort = await freePort();
 const nextPort = await freePort();
 const phonePort = await freePort();
 const relayUrl = `ws://127.0.0.1:${relayPort}/ws`;
-const appUrl = `http://localhost:${phonePort}/`;
+const appUrl = `http://localhost:${phonePort}${phoneBase}`;
 const nextOrigin = `http://127.0.0.1:${nextPort}`;
 
 const startRelay = async () => {
@@ -113,28 +117,60 @@ const startModel = async () => {
 	const requests = [];
 	let releaseSlow;
 	const slowGate = new Promise((resolve) => { releaseSlow = resolve; });
-	const lastUserText = (messages) => {
-		const last = [...messages].reverse().find((message) => message.role === "user");
-		if (!last) return "";
-		return typeof last.content === "string" ? last.content : (last.content ?? []).map((part) => part.text ?? "").join("");
+	const textOf = (message) => !message ? "" : typeof message.content === "string" ? message.content : (message.content ?? []).map((part) => part.text ?? "").join("");
+	const lastUserText = (messages) => textOf([...messages].reverse().find((message) => message.role === "user"));
+	const quizArguments = JSON.stringify({
+		question: "Which fruit is yellow?",
+		options: [{ label: "Cherry", value: "a" }, { label: "Banana", value: "b" }, { label: "Plum", value: "c" }],
+		explanation: "Bananas are yellow when ripe.",
+		correctAnswer: "b",
+	});
+	const researchArguments = JSON.stringify({ question: "What is the answer, alpha or bravo?" });
+	const scripted = (messages, researcher) => {
+		if (researcher) return { researcher: true, words: ["BRIEF: bravo is the answer [source: example]"], pause: 3000 };
+		const last = messages.at(-1);
+		const prompt = lastUserText(messages);
+		if (last?.role === "tool") {
+			const call = [...messages].reverse().find((message) => message.role === "assistant" && message.tool_calls?.length)?.tool_calls[0].function.name;
+			if (call === "probe") return { words: ["Quiz answer received."] };
+			if (call === "research") return { words: ["INTERMEDIATE: the brief is still arriving."] };
+		}
+		if (last?.role === "user" && prompt.includes("BRIEF: bravo")) return { words: ["FINALANSWER bravo, from the brief."] };
+		if (last?.role === "user" && prompt.includes("QUIZME")) return { call: { name: "probe", arguments: quizArguments } };
+		if (last?.role === "user" && prompt.includes("RESEARCHME")) return { call: { name: "research", arguments: researchArguments } };
+		const slow = prompt.includes("SLOWREPLY");
+		return { slow, words: slow ? ["Slow ", "reply ", "begins "] : ["Alpha ", "bravo ", "charlie ", "delta ", "echo."] };
 	};
 	const server = http.createServer(async (req, res) => {
 		let raw = "";
 		for await (const chunk of req) raw += chunk;
 		if (req.method !== "POST" || !req.url?.endsWith("/chat/completions")) { res.writeHead(404); res.end(); return; }
 		const body = JSON.parse(raw);
-		const prompt = lastUserText(body.messages ?? []);
-		requests.push({ prompt, system: JSON.stringify(body.messages?.[0]?.content ?? "").slice(0, 80) });
+		const messages = body.messages ?? [];
+		const prompt = lastUserText(messages);
+		const system = textOf(messages[0]);
+		const plan = scripted(messages, system.startsWith("You are a research specialist"));
+		const last = messages.at(-1);
+		const toolResult = textOf([...messages].reverse().find((message) => message.role === "tool"));
+		requests.push({ prompt, system: system.slice(0, 80), model: body.model, researcher: !!plan.researcher, tools: (body.tools ?? []).map((tool) => tool.function?.name), roles: messages.map((message) => message.role), last: { role: last?.role, text: textOf(last) }, toolResult, at: Date.now() });
 		res.writeHead(200, { "content-type": "text/event-stream" });
 		let closed = false;
 		res.on("close", () => { closed = true; });
 		const send = (delta, finish = null, extra = {}) => { if (!closed) res.write(`data: ${JSON.stringify({ id: "mock", choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`); };
-		const slow = prompt.includes("SLOWREPLY");
-		const words = slow ? ["Slow ", "reply ", "begins "] : ["Alpha ", "bravo ", "charlie ", "delta ", "echo."];
+		const slow = !!plan.slow;
 		send({ role: "assistant", content: "" });
-		for (const word of words) {
+		if (plan.pause) await delay(plan.pause);
+		if (plan.call) {
+			send({ tool_calls: [{ index: 0, id: `call_${requests.length}`, type: "function", function: { name: plan.call.name, arguments: "" } }] });
+			send({ tool_calls: [{ index: 0, function: { arguments: plan.call.arguments } }] });
+			send({}, "tool_calls", { usage: { prompt_tokens: 2, completion_tokens: 2 } });
+			if (!closed) res.write("data: [DONE]\n\n");
+			res.end();
+			return;
+		}
+		for (const word of plan.words) {
 			send({ content: word });
-			await delay(slow ? 50 : 400);
+			await delay(slow ? 50 : plan.pause ? 0 : 400);
 		}
 		if (slow) {
 			await Promise.race([slowGate, delay(60_000)]);
@@ -150,11 +186,37 @@ const startModel = async () => {
 	return { requests, releaseSlow: () => releaseSlow(), port: server.address().port };
 };
 
+const startTranscriber = async () => {
+	const uploads = [];
+	const server = http.createServer(async (req, res) => {
+		const chunks = [];
+		for await (const chunk of req) chunks.push(chunk);
+		if (req.method !== "POST" || req.url !== "/v1/audio/transcriptions") { res.writeHead(404); res.end(); return; }
+		const body = Buffer.concat(chunks);
+		const riff = body.indexOf("RIFF");
+		const text = body.toString("latin1");
+		uploads.push({
+			contentType: req.headers["content-type"] ?? "",
+			model: /name="model"\r\n\r\n([^\r]*)/.exec(text)?.[1],
+			wavBytes: riff < 0 ? 0 : body.readUInt32LE(riff + 40),
+		});
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ text: "dictated words" }));
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	servers.push(server);
+	return { uploads, baseUrl: `http://127.0.0.1:${server.address().port}/v1` };
+};
+
+const phoneHits = [];
 const startPhoneServer = async () => {
 	const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".webmanifest": "application/manifest+json", ".png": "image/png", ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf", ".svg": "image/svg+xml" };
 	const server = http.createServer((req, res) => {
 		const pathname = decodeURIComponent(new URL(req.url, "http://x").pathname);
-		let file = path.join(phoneDist, pathname);
+		phoneHits.push(pathname);
+		if (!pathname.startsWith(phoneBase)) { res.writeHead(404); res.end(); return; }
+		let file = path.join(phoneDist, pathname.slice(phoneBase.length));
 		if (!file.startsWith(phoneDist) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(phoneDist, "index.html");
 		res.writeHead(200, { "content-type": types[path.extname(file)] ?? "application/octet-stream", "cache-control": "no-store" });
 		fs.createReadStream(file).pipe(res);
@@ -174,8 +236,11 @@ const waitText = (text, timeout = 20_000) => page.waitForFunction((needle) => do
 const waitGone = (text, timeout = 20_000) => page.waitForFunction((needle) => !document.body.innerText.includes(needle), { timeout }, text);
 const waitOnline = () => page.waitForFunction(() => /(^|\n)\s*Online\s*($|\n)/.test(document.body.innerText), { timeout: 40_000 });
 
+let tutorChatId;
 const send = async (text) => {
+	if (tutorChatId) await waitFor("tutor chat idle", async () => (await api("GET", `/api/chats/${tutorChatId}`)).json.turnInFlight === false, 30_000);
 	await page.waitForSelector('[data-testid="composer"] [contenteditable=true]', { visible: true, timeout: 20_000 });
+	await page.waitForFunction(() => ![...document.querySelectorAll('[data-testid="composer"] button')].some((element) => (element.getAttribute("aria-label") || element.innerText.trim()) === "Stop"), { timeout: 30_000 });
 	await page.click('[data-testid="composer"] [contenteditable=true]');
 	await page.keyboard.type(text);
 	await page.keyboard.press("Enter");
@@ -200,7 +265,7 @@ try {
 	const baseUrl = `http://127.0.0.1:${modelServer.port}/v1`;
 	const bindingId = randomBytes(16).toString("hex");
 	fs.writeFileSync(authFile, JSON.stringify({ __learnharness_custom_provider_binding: JSON.stringify({ version: 1, id: bindingId, baseUrl, authMode: "keyless" }) }), { mode: 0o600 });
-	const customProvider = { baseUrl, authMode: "keyless", credentialBindingId: bindingId, models: [{ id: "m", context: 128000, maxTokens: 4000 }] };
+	const customProvider = { baseUrl, authMode: "keyless", credentialBindingId: bindingId, models: [{ id: "m", context: 128000, maxTokens: 4000 }, { id: "m2", context: 128000, maxTokens: 4000 }] };
 	fs.writeFileSync(path.join(data, "settings.json"), JSON.stringify({ version: 1, models: { strong: slot, cheap: slot, vision: slot }, customProvider, graph: { enabled: false } }));
 
 	const nextEnv = { PATH: process.env.PATH, HOME: scratch, PORT: String(nextPort), HOSTNAME: "127.0.0.1", NODE_ENV: "production", LH_DATA_DIR: data, LH_AUTH_FILE: authFile, LH_IGNORE_ENV_KEYS: "1", NEXT_TELEMETRY_DISABLED: "1", LH_DESKTOP_SERVER: "1", LH_DESKTOP_API_SECRET: secret };
@@ -219,7 +284,7 @@ try {
 	const { json: invite } = await api("POST", "/api/remote/invite");
 	assert.ok(invite.link?.startsWith(`${appUrl}#pair=lh1`), `invite link ${invite.link}`);
 
-	browser = await puppeteer.launch({ executablePath: chrome, headless: true, pipe: true, userDataDir: path.join(scratch, "browser"), args: ["--no-sandbox", "--disable-background-networking", "--disable-sync", "--no-first-run", "--disable-default-apps"] });
+	browser = await puppeteer.launch({ executablePath: chrome, headless: true, pipe: true, userDataDir: path.join(scratch, "browser"), args: ["--no-sandbox", "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", "--disable-background-networking", "--disable-sync", "--no-first-run", "--disable-default-apps"] });
 	page = await browser.newPage();
 	page.setDefaultTimeout(30_000);
 	await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
@@ -330,7 +395,166 @@ try {
 		pass("6 mid-turn drop: error/reconnect shown, prompt sent once, usable after relay restart");
 	}
 
-	// Scenario 7: removal while connected.
+	const tutorId = chatsBefore[0].id;
+	tutorChatId = tutorId;
+	const tutorRecord = async () => (await api("GET", `/api/chats/${tutorId}`)).json;
+	const echoCount = async () => (await bodyText()).split("echo.").length - 1;
+	const clearComposer = async () => {
+		await page.click('[data-testid="composer"] [contenteditable=true]');
+		await page.keyboard.down("Control");
+		await page.keyboard.press("a");
+		await page.keyboard.up("Control");
+		await page.keyboard.press("Backspace");
+	};
+
+	// Scenario 7: the app is served under the GitHub Pages style base path.
+	{
+		const url = new URL(page.url());
+		assert.ok(url.pathname.startsWith(phoneBase), `page path ${url.pathname}`);
+		const stray = phoneHits.filter((hit) => !hit.startsWith(phoneBase) && hit !== "/favicon.ico");
+		assert.deepEqual(stray, [], "requests outside the base path");
+		assert.ok(phoneHits.some((hit) => hit.startsWith(`${phoneBase}assets/`) && hit.endsWith(".js")), "no bundle served under the base path");
+		const worklet = await page.evaluate(async (file) => { const r = await fetch(file); return { status: r.status, type: r.headers.get("content-type"), text: await r.text() }; }, `${phoneBase}worklets/pcm-capture.js`);
+		assert.equal(worklet.status, 200);
+		assert.equal(worklet.type, "text/javascript");
+		assert.match(worklet.text, /registerProcessor|AudioWorkletProcessor/);
+		pass("7 base path: app and worklet served under /learnharness/ only");
+	}
+
+	// Scenario 8: model dropdown lists the custom provider's models, picking one changes the Tutor.
+	{
+		await page.waitForSelector('[data-testid="stats-model"]', { visible: true });
+		await page.click('[data-testid="stats-model"]');
+		await page.waitForSelector('[data-testid="model-option-m2"]', { visible: true, timeout: 20_000 });
+		const listed = await page.$$eval('[data-testid^="model-option-"]', (elements) => elements.map((element) => element.dataset.testid).sort());
+		assert.deepEqual(listed, ["model-option-m", "model-option-m2"]);
+		assert.equal(await page.$('[data-testid="setup-cta"]'), null, "setup CTA must be absent");
+		const text = await bodyText();
+		assert.ok(!text.includes("Set up your models") && !/can.t load your models/i.test(text), `setup or load error shown: ${text.slice(0, 300)}`);
+		await shot("model-menu");
+		await page.click('[data-testid="model-option-m2"]');
+		await waitFor("tutor chat model m2", async () => (await tutorRecord()).settings?.model?.id === "m2");
+		const before = modelServer.requests.length;
+		const echoes = await echoCount();
+		await send("Model check please");
+		await waitFor("model request", async () => modelServer.requests.slice(before).some((request) => request.prompt === "Model check please"));
+		const request = modelServer.requests.slice(before).find((entry) => entry.prompt === "Model check please");
+		await waitFor("model check reply", async () => (await echoCount()) > echoes, 30_000);
+		assert.equal(request.model, "m2");
+		await shot("model-m2");
+		pass("8 models: both listed, no setup CTA, m2 stored on the Tutor and sent to the model");
+	}
+
+	// Scenario 9: a graded check shows as a choice dock, the answer reaches the model.
+	{
+		const before = modelServer.requests.length;
+		await send("QUIZME please");
+		await page.waitForSelector('[data-testid="question-dock"]', { visible: true, timeout: 30_000 });
+		const choices = await page.$$eval('[data-testid="question-dock"] [role=radio]', (elements) => elements.map((element) => element.innerText.replace(/\s+/g, " ").trim()));
+		assert.equal(choices.length, 3, `choices ${JSON.stringify(choices)}`);
+		for (const label of ["Cherry", "Banana", "Plum"]) assert.ok(choices.some((choice) => choice.includes(label)), `missing ${label} in ${JSON.stringify(choices)}`);
+		const dock = await page.$eval('[data-testid="question-dock"]', (element) => element.innerText);
+		assert.ok(dock.includes("Which fruit is yellow?") && dock.includes("I don't know"), dock);
+		assert.equal((await bodyText()).split("Which fruit is yellow?").length - 1, 1, "question must appear once, in the dock");
+		await shot("question-dock");
+		await page.evaluate(() => [...document.querySelectorAll('[data-testid="question-dock"] [role=radio]')].find((element) => element.innerText.includes("Banana")).click());
+		await page.waitForSelector('[data-testid="question-dock"] [role=radio][aria-checked=true]');
+		await page.click('[data-testid="thinking-field"] textarea, [data-testid="thinking-field"] [contenteditable=true]');
+		await page.keyboard.type("Ripe bananas are yellow");
+		await shot("question-answered");
+		await waitFor("answer accepted", async () => {
+			await page.evaluate(() => [...document.querySelectorAll('[data-testid="question-dock"] button')].find((element) => /Submit answer/.test(element.innerText))?.click());
+			return (await page.$('[data-testid="question-dock"]')) === null;
+		}, 15_000);
+		await waitText("Quiz answer received.", 30_000);
+		const followUp = modelServer.requests.slice(before).find((entry) => entry.last.role === "tool");
+		assert.ok(followUp, "no model request carried the tool result");
+		assert.match(followUp.toolResult, /Banana/, followUp.toolResult);
+		assert.doesNotMatch(followUp.toolResult, /Cherry|Plum/, followUp.toolResult);
+		assert.match(followUp.toolResult, /Ripe bananas are yellow/, followUp.toolResult);
+		assert.equal(await page.$('[data-testid="question-dock"]'), null, "dock must close after answering");
+		pass("9 multiple choice: 3 options in the dock, chosen option and reasoning reach the model");
+	}
+
+	// Scenario 10: research awaits the brief, one final answer.
+	{
+		const before = modelServer.requests.length;
+		const started = Date.now();
+		await send("RESEARCHME please");
+		await waitText("FINALANSWER bravo", 90_000);
+		const elapsed = Date.now() - started;
+		await delay(2500);
+		const seen = modelServer.requests.slice(before);
+		const tutor = seen.filter((request) => !request.researcher);
+		const researcher = seen.filter((request) => request.researcher);
+		assert.ok(researcher.length >= 1, "the research sub-agent never called the model");
+		assert.equal(tutor.length, 2, `tutor requests: ${JSON.stringify(tutor.map((request) => request.roles))}`);
+		const resumed = tutor[1];
+		assert.match(resumed.toolResult, /^Done\. The brief/, resumed.toolResult);
+		assert.equal(resumed.last.role, "user", `brief must be steered into the same request: ${JSON.stringify(resumed.roles)}`);
+		assert.match(resumed.last.text, /BRIEF: bravo is the answer/);
+		assert.ok(resumed.at - researcher[0].at >= 2500, `tutor resumed ${resumed.at - researcher[0].at} ms after the sub-agent started`);
+		const record = await tutorRecord();
+		const from = record.messages.findLastIndex((message) => message.role === "user" && JSON.stringify(message.content).includes("RESEARCHME"));
+		const turn = record.messages.slice(from + 1);
+		const assistantTexts = turn.filter((message) => message.role === "assistant").flatMap((message) => message.content.filter((block) => block.type === "text" && block.text.trim()).map((block) => block.text));
+		assert.deepEqual(assistantTexts, ["FINALANSWER bravo, from the brief."], JSON.stringify(turn.map((message) => message.role)));
+		const text = await bodyText();
+		assert.equal(text.split("FINALANSWER").length - 1, 1, "final answer shown more than once");
+		const between = text.slice(text.lastIndexOf("RESEARCHME please"), text.lastIndexOf("FINALANSWER"));
+		assert.ok(!/INTERMEDIATE|still arriving/.test(between), `intermediate text on the phone: ${between}`);
+		await shot("research-final");
+		pass("10 research: Tutor waited for the brief, one final answer", `${elapsed} ms to final answer, ${resumed.at - researcher[0].at} ms sub-agent to resume`);
+	}
+
+	// Scenario 11: dictation uploads while recording and lands in the composer.
+	{
+		const transcriber = await startTranscriber();
+		const configured = await api("PUT", "/api/settings/dictation", { engine: "custom", language: "en", customBaseUrl: transcriber.baseUrl, customModel: "fake-stt" });
+		assert.equal(configured.status, 200, JSON.stringify(configured.json));
+		await page.waitForSelector('[data-testid="dictation-toggle"]', { visible: true });
+		await page.click('[data-testid="dictation-toggle"]');
+		await page.waitForSelector('[data-testid="dictation-bar"]', { visible: true, timeout: 20_000 });
+		const recordingStarted = Date.now();
+		await delay(6000);
+		await shot("dictating");
+		await page.click('[data-testid="dictation-toggle"]');
+		await page.waitForFunction(() => document.querySelector('[data-testid="composer"] [contenteditable=true]')?.innerText.includes("dictated words"), { timeout: 30_000 });
+		const total = Date.now() - recordingStarted;
+		assert.equal(transcriber.uploads.length, 1, JSON.stringify(transcriber.uploads));
+		const [upload] = transcriber.uploads;
+		assert.match(upload.contentType, /^multipart\/form-data/);
+		assert.equal(upload.model, "fake-stt");
+		assert.ok(upload.wavBytes > 5 * 32_000, `wav covers ${upload.wavBytes / 32_000} s`);
+		assert.ok(phoneHits.includes(`${phoneBase}worklets/pcm-capture.js`) && !phoneHits.includes("/worklets/pcm-capture.js"), "worklet must load from the base path");
+		await shot("dictated");
+		await clearComposer();
+		pass("11 dictation: 6 s recorded, transcript in composer", `${(upload.wavBytes / 32_000).toFixed(1)} s of audio, ${total} ms from start to text`);
+	}
+
+	// Scenario 12: a setup error is fully readable and the second tap shows the notice.
+	{
+		const configured = await api("PUT", "/api/settings/dictation", { engine: "custom", language: "en", customBaseUrl: "", customModel: "" });
+		assert.equal(configured.status, 200, JSON.stringify(configured.json));
+		await page.click('[data-testid="dictation-toggle"]');
+		const failed = '[data-testid="dictation-toggle"][aria-label^="Dictation failed"]';
+		await page.waitForSelector(failed, { visible: true, timeout: 20_000 });
+		const label = await page.$eval(failed, (element) => element.getAttribute("aria-label").replace(/^Dictation failed: /, ""));
+		const metrics = await page.$eval(`${failed} > span`, (span) => ({ scrollWidth: span.scrollWidth, clientWidth: span.clientWidth, text: span.innerText, lineCount: Math.round(span.getBoundingClientRect().height / parseFloat(getComputedStyle(span).lineHeight)) }));
+		assert.ok(label.length > 10, `setup error text ${label}`);
+		assert.equal(metrics.text, label);
+		assert.ok(metrics.scrollWidth <= metrics.clientWidth, `error clipped ${JSON.stringify(metrics)}`);
+		await shot("dictation-error");
+		await page.click(failed);
+		await page.waitForSelector('[data-testid="settings-notice"]', { visible: true });
+		assert.ok((await page.$eval('[data-testid="settings-notice"]', (element) => element.innerText)).includes("Settings are on your computer"));
+		await shot("settings-notice");
+		await page.click('[data-testid="settings-close"]');
+		await page.waitForSelector('[data-testid="settings-notice"]', { hidden: true });
+		pass("12 dictation error: setup error fully visible, notice shown and closed", `"${label}", ${metrics.lineCount} line(s)`);
+	}
+
+	// Scenario 13: removal while connected.
 	{
 		const removed = await api("DELETE", `/api/remote/devices/${deviceId}`);
 		assert.equal(removed.status, 200, JSON.stringify(removed.json));
@@ -352,13 +576,13 @@ try {
 		assert.equal(record, null, "identity must be gone from IndexedDB");
 		assert.deepEqual((await api("GET", "/api/remote")).json.devices, []);
 		await shot("unpaired-after-reload");
-		pass("7 remove: removal notice shown, identity gone after reload");
+		pass("13 remove: removal notice shown, identity gone after reload");
 	}
 
-	// Scenario 8: console and page errors.
+	// Scenario 14: console and page errors.
 	{
 		assert.deepEqual(unexpected, [], `unexpected console or page errors:\n${unexpected.join("\n")}`);
-		pass("8 console: no unexpected console or page errors");
+		pass("14 console: no unexpected console or page errors");
 		for (const entry of expectedNoise) console.log(`expected noise (${entry.count}x): ${entry.reason}`);
 	}
 	console.log(`\nphone smoke passed: ${results.length} scenarios`);
