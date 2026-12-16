@@ -14,7 +14,7 @@ const mainFile = fileURLToPath(new URL("../electron/main.cjs", import.meta.url))
 const mainSource = readFileSync(mainFile, "utf8");
 const mainRequire = createRequire(mainFile);
 
-function fixture({ packaged = true, updaterMissing = false, platform = "darwin", home = "/fixture/home" } = {}) {
+function fixture({ packaged = true, updaterMissing = false, platform = "darwin", home = "/fixture/home", feedFile = true, updateFeedEnv = "" } = {}) {
 	let settings: string | Error = JSON.stringify({ version: 1, general: { autoUpdate: true } });
 	const settingsReads: string[] = [];
 	const order: string[] = [];
@@ -31,6 +31,8 @@ function fixture({ packaged = true, updaterMissing = false, platform = "darwin",
 		autoInstallOnAppQuit = false;
 		result: object | null = { updateInfo: { version: "0.3.7" } };
 		failure: Error | null = null;
+		feeds: unknown[] = [];
+		setFeedURL(feed: unknown) { this.feeds.push(feed); }
 		checkForUpdates() {
 			this.checks++;
 			this.emit("checking-for-update");
@@ -103,10 +105,14 @@ function fixture({ packaged = true, updaterMissing = false, platform = "darwin",
 					if (settings instanceof Error) throw settings;
 					return settings;
 				}, mkdirSync() {}, appendFileSync() {},
+				existsSync: (file: string) => feedFile && file === path.join("/fixture/resources", "app-update.yml"),
 			};
 			return mainRequire(id);
 		},
-		process: { argv: [], env: { LH_DEV_URL: "http://127.0.0.1:9000" }, platform, on() {} },
+		process: {
+			argv: [], platform, on() {}, resourcesPath: "/fixture/resources",
+			env: { LH_DEV_URL: "http://127.0.0.1:9000", ...(updateFeedEnv ? { LH_UPDATE_FEED: updateFeedEnv } : {}) },
+		},
 		__dirname: path.dirname(mainFile), URL, AbortController,
 		setInterval: (callback: () => void, delay: number) => intervals.push({ callback, delay }),
 		setTimeout() {},
@@ -177,6 +183,29 @@ describe("automatic-update preference gate", () => {
 			assert.equal(f.state().status, "disabled");
 		});
 	}
+});
+
+describe("builds without an update feed", () => {
+	it("stay disabled when app-update.yml is absent and no override is set", async () => {
+		const f = fixture({ feedFile: false });
+		f.run("setupAutoUpdater()"); await f.check(true); await f.check();
+		assert.equal(f.updater.checks, 0);
+		assert.equal(f.settingsReads.length, 0);
+		assert.equal(f.state().status, "disabled");
+	});
+
+	it("still update from an explicit LH_UPDATE_FEED override", async () => {
+		const f = fixture({ feedFile: false, updateFeedEnv: "https://updates.example.com/" });
+		f.run("setupAutoUpdater()"); await f.check();
+		assert.equal(f.updater.checks, 1);
+		assert.equal(JSON.stringify(f.updater.feeds), JSON.stringify([{ provider: "generic", url: "https://updates.example.com/" }]));
+	});
+
+	it("keep upstream behavior when app-update.yml ships", async () => {
+		const f = fixture({ feedFile: true });
+		f.run("setupAutoUpdater()"); await f.check();
+		assert.equal(f.updater.checks, 1);
+	});
 });
 
 describe("status observation never controls the updater", () => {
