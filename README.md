@@ -22,6 +22,14 @@ Instead of just giving you an explanation, it uses your answers and thinking to 
 
 ![LearnHarness teaching session](docs/assets/teaching-session.png)
 
+## Personal tutor in this fork
+
+Open **Tutor** in the sidebar or visit `/tutor` to continue one conversation. Bring an unfinished idea, ask for a refresher, or try a problem. The tutor can ask a graded question, pose an exercise and come back to the original idea. You can edit its instructions in **Settings → Agent → Tutor**. It uses shared prompt overrides and its own `tutor/00-tutor.md`. Your original teaching and practice prompts remain available in their respective sessions.
+
+The tutor uses the transcript and, when enabled, saved-session search to revisit earlier reasoning. Compaction keeps a summary of open questions, proposed connections and revisions. The original conversation stays on disk. Saved-session search can also surface Tutor messages in other sessions, and retrieved text can go to your selected model provider. Tutor conversations are excluded from knowledge graph extraction so hypotheses can stay tentative.
+
+The [phone setup](docs/getting-started.md#continue-with-tutor-on-android) uses one web server for both devices. The installable web app opens directly in Tutor.
+
 ## How it works
 
 1. **Measure.** Before teaching, the agent finds where your understanding ends on each part the lesson depends on. Your answers, confidence, and thinking show it where to start.
