@@ -34,6 +34,10 @@ const DENIED_ROOTS = new Set([
 	"activity", "antigravity", "chat", "chats", "claude-code", "custom-provider", "events", "graph", "jobs", "keys", "models",
 	"plugin-catalog", "plugins", "remote", "search", "settings", "stt", "subscriptions", "themes",
 ]);
+const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const MODEL_FIELD_MAX = 256;
+const MODEL_ENTRY_KEYS = ["id", "name", "provider", "input", "supportedLevels", "cost", "contextWindow"];
+const SLOT_NAMES = ["strong", "cheap", "vision"];
 const RECORD_KEYS = [
 	"id", "title", "kind", "createdAt", "updatedAt", "messages", "settings", "turns", "pricing", "turnInFlight", "turnError", "compacting",
 	"pluginQuestionAvailability", "pluginProblemAvailability",
@@ -199,6 +203,41 @@ const createdChat: Shape = {
 	},
 };
 
+const modelCatalogShape: Shape = {
+	type: "json",
+	project: (value) => {
+		const source = isObject(value) ? value : {};
+		const models = Array.isArray(source.models) ? source.models.filter((model) => isObject(model) && typeof model.id === "string" && typeof model.provider === "string") : [];
+		const slots = isObject(source.slots) ? source.slots : {};
+		const providers = Array.isArray(source.providers) ? source.providers.filter((provider) => isObject(provider) && typeof provider.id === "string") : [];
+		return {
+			models: models.map((model) => pick(model, MODEL_ENTRY_KEYS)),
+			slots: Object.fromEntries(SLOT_NAMES.map((name) => {
+				const slot = slots[name];
+				return [name, isObject(slot) && isObject(slot.model) ? { model: pick(slot.model, ["provider", "id"]) } : null];
+			})),
+			providers: providers.map((provider) => ({ id: provider.id, keyPresent: provider.keyPresent === true })),
+			...(source.antigravityDiscoveryNeeded === true ? { antigravityDiscoveryNeeded: true } : {}),
+		};
+	},
+};
+
+function modelString(value: unknown): string {
+	if (typeof value !== "string" || value.length === 0 || value.length > MODEL_FIELD_MAX) throw badRequest("Unexpected body.");
+	return value;
+}
+
+function tutorSettingsBody(request: ReqMessage): { model: { provider: string; id: string }; thinkingLevel?: string } {
+	const body = jsonBody(bodyText(request));
+	if (!isObject(body) || Object.keys(body).some((key) => key !== "model" && key !== "thinkingLevel") || !isObject(body.model)) throw badRequest("Unexpected body.");
+	const { model } = body;
+	if (Object.keys(model).length !== 2) throw badRequest("Unexpected body.");
+	const picked = { provider: modelString(model.provider), id: modelString(model.id) };
+	if (body.thinkingLevel === undefined) return { model: picked };
+	if (typeof body.thinkingLevel !== "string" || !THINKING_LEVELS.has(body.thinkingLevel)) throw badRequest("Unexpected thinking level.");
+	return { model: picked, thinkingLevel: body.thinkingLevel };
+}
+
 function chatListShape(): Shape {
 	return {
 		type: "json",
@@ -279,6 +318,7 @@ async function planChat(ctx: Ctx, request: ReqMessage, segments: string[], query
 	}
 	if (query) throw refuse();
 	const [name, a, b] = rest;
+	if (rest.length === 1 && name === "settings" && method === "PUT") return proxy("PUT", target(), project(["settings"]), { body: tutorSettingsBody(request) });
 	if (rest.length === 1 && name === "stream" && method === "GET") return proxy("GET", target(), RAW, { sse: true });
 	if (rest.length === 2 && name === "images" && method === "GET" && HEX64.test(a!)) return proxy("GET", target());
 	if (rest.length === 1 && method === "POST") {
@@ -318,7 +358,7 @@ async function plan(ctx: Ctx, request: ReqMessage): Promise<Plan> {
 	if (!DENIED_ROOTS.has(root)) throw notFound();
 	if (root in STUBS || root === "models") {
 		if (method !== "GET" || segments.length !== 2 || query) throw refuse();
-		if (root === "models") return { kind: "reply", status: 503, json: { error: "Models are chosen on the computer." } };
+		if (root === "models") return proxy("GET", "/api/models", modelCatalogShape);
 		return { kind: "reply", status: 200, json: STUBS[root] };
 	}
 	if (root === "chats") return planChat(ctx, request, segments, query);

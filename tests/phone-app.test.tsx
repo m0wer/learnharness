@@ -74,6 +74,12 @@ describe("phone app build", () => {
 		}
 	});
 
+	it("replaces the model setup dialog with the computer notice", () => {
+		const bundle = walk("assets").filter((f) => f.endsWith(".js")).map(read).join("\n");
+		assert.ok(bundle.includes("Set up models on your computer."));
+		assert.ok(!bundle.includes("Pick the model for each tier"));
+	});
+
 	it("precaches existing files only, with a build-hash cache name", () => {
 		const sw = read("sw.js");
 		assert.doesNotMatch(sw, /__BUILD_ID__|__PRECACHE__/);
