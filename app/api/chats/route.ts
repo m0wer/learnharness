@@ -23,10 +23,6 @@ export async function POST(req: Request) {
 	const body = (await req.json().catch(() => ({}))) as { title?: unknown; kind?: unknown; graphContext?: unknown } | null;
 	if (body === null) return Response.json({ error: "Invalid JSON body" }, { status: 400 });
 	const title = typeof body.title === "string" ? body.title : "";
-	// Practice sessions (owner, 2026-10-04): kind "practice" marks the
-	// record — the practice agent + its tools from turn 1, no extraction.
-	const kind = body.kind === "practice" ? ("practice" as const) : undefined;
-	const chat = createChat(titleFromPrompt(title || "Untitled session"), kind);
 	// PER-SESSION MODELS (owner, 2026-09-28): a session owns its model +
 	// thinking level from birth — stamped verbatim from the STRONG slot,
 	// the new-session default. From here the strong slot never reaches
@@ -34,13 +30,31 @@ export async function POST(req: Request) {
 	// (PUT /api/chats/:id/settings). No strong slot configured (fresh BYOK
 	// boot) → no stamp; the turn gate's 503 models_not_configured envelope
 	// refuses honestly until the setup flow fills the slot.
-	const strong = readSettingsRecord()?.models?.strong;
-	if (strong?.model) {
-		stores.chatStore.saveSettings(chat.id, {
-			model: { provider: strong.model.provider, id: strong.model.id },
-			thinkingLevel: strong.thinkingLevel,
-		});
+	const stampStrongModel = (chatId: string) => {
+		const strong = readSettingsRecord()?.models?.strong;
+		if (strong?.model) {
+			stores.chatStore.saveSettings(chatId, {
+				model: { provider: strong.model.provider, id: strong.model.id },
+				thinkingLevel: strong.thinkingLevel,
+			});
+		}
+	};
+	// The tutor is one continuous conversation: resume the most recently
+	// active valid tutor record untouched, else create it. Everything from
+	// the lookup to the create is synchronous (no await), so concurrent
+	// requests in this process cannot both miss and create twice.
+	if (body.kind === "tutor") {
+		const existing = stores.chatStore.listChats().find((c) => c.kind === "tutor");
+		if (existing) return Response.json({ id: existing.id, title: existing.title });
+		const tutor = createChat("Tutor", "tutor");
+		stampStrongModel(tutor.id);
+		return Response.json({ id: tutor.id, title: tutor.title });
 	}
+	// Practice sessions (owner, 2026-10-04): kind "practice" marks the
+	// record — the practice agent + its tools from turn 1, no extraction.
+	const kind = body.kind === "practice" ? ("practice" as const) : undefined;
+	const chat = createChat(titleFromPrompt(title || "Untitled session"), kind);
+	stampStrongModel(chat.id);
 	// The session's map context (owner, 2026-10-04): the picked
 	// propositions ride the CREATION — message[0] is a graph-context
 	// marker (a separate custom message BEFORE the learner's first user

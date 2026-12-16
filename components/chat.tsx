@@ -294,7 +294,7 @@ export function Chat({
 	/** The session kind (practice sessions, owner 2026-10-04): practice
 	 *  renders no phase chip (no probe→teach arc applies) and a Practice
 	 *  tag rides the header instead. */
-	kind?: "teach" | "practice";
+	kind?: "teach" | "practice" | "tutor";
 	initialPrompt?: string;
 	/** A teacher turn is running server-side but attached to no client
 	 * (navigated away mid-turn, returned while in flight). */
@@ -913,6 +913,7 @@ export function Chat({
 				const entry = readOpeningPromptEntry(chatId);
 				const prompt = initialPrompt || entry?.text; // Legacy links still work.
 				if (!initialPromptOwed(initialMessages, prompt)) {
+					if (kind === "tutor" && entry && !entry.attempted) applyText(entry.text);
 					if (initialMessages.some(m => m.role === "user" || m.role === "assistant")) clearOpeningPrompt(chatId);
 					return;
 				}
@@ -924,7 +925,7 @@ export function Chat({
 				deliverOpeningPrompt(prompt!);
 			},
 		);
-	}, [chatId, initialPrompt, initialMessages, initiallyInFlight, surfaceTarget, deliverOpeningPrompt, applyText]);
+	}, [chatId, kind, initialPrompt, initialMessages, initiallyInFlight, surfaceTarget, deliverOpeningPrompt, applyText]);
 
 	useEffect(() => {
 		if (!hasConfirmedConversation) return;
@@ -1996,7 +1997,7 @@ export function Chat({
 					{/* Practice (owner, 2026-10-04): the coverage ring hides —
 				    practice never extracts, so an ever-filling ring with no
 				    run behind it would lie. */}
-					{kind !== "practice" && <CoverageRing chatId={chatId} refreshKey={coverageTick} />}
+					{kind === "teach" && <CoverageRing chatId={chatId} refreshKey={coverageTick} />}
 					{/* Practice sessions: no phase arc — a quiet Practice tag
 					    instead of the phase chip. */}
 					{kind === "practice" ? (
@@ -2009,7 +2010,7 @@ export function Chat({
 							<DumbbellIcon className="size-3" />
 							Practice
 						</span>
-					) : (
+					) : kind === "tutor" ? null : (
 						<PhaseChip phase={phases.at(-1) ?? "probe"} />
 					)}
 					<PluginSessionTopBarActions readContext={actionContext} captureContext={captureActionContext} refreshRef={refreshPluginActions} />
@@ -2024,8 +2025,8 @@ export function Chat({
 						<div ref={transcriptColumnRef} data-session-find-root="" className={`${COLUMN} flex ${dockExitFloor ? "flex-none" : "flex-1"} flex-col gap-4 pt-4`}>
 							{messages.length === 0 && !busy && (
 								<ConversationEmptyState
-									title="New session"
-									description="The teacher will open by probing what you already know."
+									title={kind === "tutor" ? "Tutor" : "New session"}
+									description={kind === "tutor" ? "Bring an idea, a question, or a problem." : "The teacher will open by probing what you already know."}
 								/>
 							)}
 
@@ -2312,7 +2313,7 @@ export function Chat({
 							// applies.
 							nextProblem={nextReady}
 							onNext={sendNext}
-							placeholder={nextReady ? "Ask anything, or press Enter for the next one." : undefined}
+							placeholder={kind === "tutor" ? "What’s on your mind?" : nextReady ? "Ask anything, or press Enter for the next one." : undefined}
 						/>
 					}
 					onSubmitAnswer={(output) => {

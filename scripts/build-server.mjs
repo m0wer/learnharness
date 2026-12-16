@@ -91,7 +91,7 @@ buildPluginAuthoring({ root: ROOT, standalone: true });
 // generic dist/** earlier broke pi-ai / pi-agent-core's runtime dist/.
 // Never touch ROOT/dist or ROOT/node_modules/electron (the running app
 // and the build runtime); native canvas/resvg packages stay untouched.
-for (const extra of ["plugins", "dist", path.join("node_modules", "electron")]) {
+for (const extra of ["plugins", "dist", "tmp", path.join("node_modules", "electron")]) {
 	const target = path.join(STANDALONE, extra);
 	if (exists(target)) {
 		fs.rmSync(target, { recursive: true, force: true });
@@ -174,8 +174,9 @@ for (const asset of [
 	"public/worklets/pcm-capture.js",
 	"public/plugin-authoring/learnharness-plugins.zip",
 	"src/agent/system-prompt.md",
-	// Same fragment grammar as src/core/prompt-segments.ts; all five roles/appendices.
-	...["teacher", "prober", "practice", "shared", "side-chat"].flatMap((dir) => sourceFiles(`${promptDir}/${dir}`, /^\d+-[\w.-]+\.md$/)),
+	...fs.readdirSync(path.join(ROOT, promptDir), { withFileTypes: true })
+		.filter(entry => entry.isDirectory())
+		.flatMap(entry => sourceFiles(`${promptDir}/${entry.name}`, /^\d+-[\w.-]+\.md$/)),
 	// All runtime imports select the explicit legacy .mjs subpath, not the
 	// package's default main. The worker is also a relative .mjs import.
 	`${pdfjs}/legacy/build/pdf.mjs`, `${pdfjs}/legacy/build/pdf.worker.mjs`,

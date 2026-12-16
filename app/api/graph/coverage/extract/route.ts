@@ -40,6 +40,9 @@ export async function POST(request: Request) {
 	if (record.kind === "practice") {
 		return Response.json({ error: "Practice sessions do not extract into the knowledge graph." }, { status: 400 });
 	}
+	if ((record.kind ?? "teach") !== "teach") {
+		return Response.json({ error: "Only teaching sessions can be extracted." }, { status: 400 });
+	}
 	try {
 		const started = await extraction.startExtraction(chatId);
 		if (started.status === "already_running") {

@@ -14,7 +14,7 @@ const parameters = Type.Object({
 	context: Type.Optional(Type.Integer({ minimum: 0, maximum: 2, description: "Adjacent evidence rows to show on either side (default 0); side context stays in its own thread." })),
 }, { additionalProperties: false });
 
-const description = `Find where text appears in saved teaching or practice evidence. One session can have many main events and multiple independent side threads. Compaction does not remove original saved evidence. This searches the same evidence as \`query_sessions\`, not the graph or raw files. Titles label hits; they are not searched.
+const description = `Find where text appears in saved teaching, practice or tutor evidence. One session can have many main events and multiple independent side threads. Compaction does not remove original saved evidence. This searches the same evidence as \`query_sessions\`, not the graph or raw files. Titles label hits; they are not searched.
 
 Match fields independently (including multiline text): \`events.text\`, \`context\`, \`other_text\`, \`thinking\`, \`reading_thinking\`, \`reveal_text\`, the decoded labels in \`options_json\` and \`choices_json\`, and \`side_messages.text\`. It returns at most the first match per field per row, in session-ID and saved-source order, not relevance or recency order.
 

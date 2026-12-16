@@ -1374,6 +1374,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		try {
 			let record = chatStore.getChat(chatId);
 			if (!record) return { status: "not_found" };
+			if (record.kind === "tutor") return { status: "nothing_uncovered" };
 			clearExtractionError(chatId);
 			let covered = coverageOf(record.messages, graphStore.readCoverage(), chatId);
 			if (covered.uncovered.length === 0) return { status: "nothing_uncovered" };
@@ -1389,6 +1390,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 				// The transcript/coverage may have changed during the await.
 				record = chatStore.getChat(chatId);
 				if (!record) return { status: "not_found" };
+				if (record.kind === "tutor") return { status: "nothing_uncovered" };
 				if (preparing.controller.signal.aborted) return { status: "cancelled" };
 				covered = coverageOf(record.messages, graphStore.readCoverage(), chatId);
 				if (covered.uncovered.length === 0) return { status: "nothing_uncovered" };

@@ -14,9 +14,9 @@ import type { EmissionStats } from "./graph.ts";
 // ─── Chat records (the session store's on-disk format) ───────────────────────
 
 /** Session kind: teach is the default when a saved record omits kind.
- * Practice uses the adaptive-practice agent without teaching extraction or
- * graph writes. Reading an absent kind does not require a record migration. */
-export type ChatKind = "teach" | "practice";
+ * Practice and the continuous Tutor skip graph extraction. Tutor records
+ * use version 1000001. Existing teaching and practice records need no migration. */
+export type ChatKind = "teach" | "practice" | "tutor";
 
 /** One persisted native session under data/chats/<id>.json. Messages retain
  * native agent history; transcript rendering groups them into a separate view.
@@ -53,8 +53,13 @@ export interface ChatRecord {
 	version?: number;
 }
 
-/** The chat record format this build writes and understands. */
+/** The current teaching and practice record format. */
 export const CURRENT_CHAT_VERSION = 2;
+
+/** The only version a kind "tutor" record may carry. It sits far above
+ * CURRENT_CHAT_VERSION so every build without tutor support refuses these
+ * records instead of reading or rewriting them as ordinary sessions. */
+export const TUTOR_CHAT_VERSION = 1000001;
 
 /** Per-session model and thinking choices for native conversation agents.
  * Each absent field falls back independently to the strong model slot; no
