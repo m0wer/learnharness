@@ -1,0 +1,17 @@
+{
+	"name": "learnharness-relay",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"license": "AGPL-3.0-only",
+	"description": "Public end-to-end encrypted message broker for the learnharness remote access feature.",
+	"engines": {
+		"node": ">=24"
+	},
+	"scripts": {
+		"start": "node server.ts"
+	},
+	"dependencies": {
+		"ws": "8.23.0"
+	}
+}

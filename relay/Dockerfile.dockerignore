@@ -1,0 +1,5 @@
+*
+!relay/package.json
+!relay/package-lock.json
+!relay/server.ts
+!src/remote/protocol.ts
