@@ -168,8 +168,9 @@ class Phone {
 	static async open(port: number, room: string, keys?: CryptoKeyPair): Promise<Phone> {
 		const pair = keys ?? (await generateSigningKey(false));
 		const spki = await exportPublicKey(pair.publicKey);
+		const id = await fingerprint(spki);
 		const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
-		const phone = new Phone(ws, pair, spki, await fingerprint(spki));
+		const phone = new Phone(ws, pair, spki, id);
 		ws.on("message", (data) => {
 			const frame = JSON.parse(data.toString()) as Body;
 			if (frame.t === "challenge") {
