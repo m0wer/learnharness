@@ -397,8 +397,8 @@ try {
 		pass("6 mid-turn drop: error/reconnect shown, prompt sent once, usable after relay restart");
 	}
 
-	// Scenario 6b: an outage that outlasts the phone's request queue, with the turn finishing meanwhile.
-	{
+	// Scenario 6b: outages that outlast the phone's request queue, with the turn finishing meanwhile.
+	for (let round = 1; round <= 3; round++) {
 		const before = modelServer.requests.length;
 		const answers = (await bodyText()).split("Slow reply begins and ends.").length - 1;
 		await send("SLOWREPLY during a long outage");
@@ -410,11 +410,12 @@ try {
 		modelServer.releaseSlow();
 		await delay(1500);
 		await startRelay();
+		await waitOnline();
 		await waitFor("answer adopted after the outage", async () => (await bodyText()).split("Slow reply begins and ends.").length - 1 === answers + 1, 60_000);
 		await waitGone("Still working on your computer", 15_000);
 		assert.equal(modelServer.requests.slice(before).filter((request) => request.prompt.includes("long outage")).length, 1);
 		await shot("long-outage-recovered");
-		pass("6b long outage: calm status shown, finished answer appears on reconnect, prompt sent once");
+		pass(`6b long outage ${round}: calm status shown, finished answer appears on reconnect, prompt sent once`);
 	}
 
 	// Scenario 6c: a message too long for one relay record.
