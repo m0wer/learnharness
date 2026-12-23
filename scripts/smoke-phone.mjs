@@ -130,13 +130,13 @@ const startModel = async () => {
 		const last = messages.at(-1);
 		const prompt = lastUserText(messages);
 		if (last?.role === "tool") {
-			const call = [...messages].reverse().find((message) => message.role === "assistant" && message.tool_calls?.length)?.tool_calls[0].function.name;
+			const call = [...messages].reverse().find((message) => message.role === "assistant" && message.tool_calls?.length)?.tool_calls.at(-1).function.name;
 			if (call === "probe") return { words: ["Quiz answer received."] };
 			if (call === "research") return { words: ["INTERMEDIATE: the brief is still arriving."] };
 		}
 		if (last?.role === "user" && prompt.includes("BRIEF: bravo")) return { words: ["FINALANSWER bravo, from the brief."] };
-		if (last?.role === "user" && prompt.includes("QUIZME")) return { call: { name: "probe", arguments: quizArguments } };
-		if (last?.role === "user" && prompt.includes("RESEARCHME")) return { call: { name: "research", arguments: researchArguments } };
+		if (last?.role === "user" && prompt.includes("QUIZME")) return { calls: [{ name: "send_to_user", arguments: JSON.stringify({ message: "EXPLAINFIRST ripe fruit changes color." }) }, { name: "probe", arguments: quizArguments }] };
+		if (last?.role === "user" && prompt.includes("RESEARCHME")) return { calls: [{ name: "research", arguments: researchArguments }] };
 		const slow = prompt.includes("SLOWREPLY");
 		return { slow, words: slow ? ["Slow ", "reply ", "begins "] : ["Alpha ", "bravo ", "charlie ", "delta ", "echo."] };
 	};
@@ -159,9 +159,11 @@ const startModel = async () => {
 		const slow = !!plan.slow;
 		send({ role: "assistant", content: "" });
 		if (plan.pause) await delay(plan.pause);
-		if (plan.call) {
-			send({ tool_calls: [{ index: 0, id: `call_${requests.length}`, type: "function", function: { name: plan.call.name, arguments: "" } }] });
-			send({ tool_calls: [{ index: 0, function: { arguments: plan.call.arguments } }] });
+		if (plan.calls) {
+			for (const [index, call] of plan.calls.entries()) {
+				send({ tool_calls: [{ index, id: `call_${requests.length}_${index}`, type: "function", function: { name: call.name, arguments: "" } }] });
+				send({ tool_calls: [{ index, function: { arguments: call.arguments } }] });
+			}
 			send({}, "tool_calls", { usage: { prompt_tokens: 2, completion_tokens: 2 } });
 			if (!closed) res.write("data: [DONE]\n\n");
 			res.end();
@@ -265,7 +267,7 @@ try {
 	const baseUrl = `http://127.0.0.1:${modelServer.port}/v1`;
 	const bindingId = randomBytes(16).toString("hex");
 	fs.writeFileSync(authFile, JSON.stringify({ __learnharness_custom_provider_binding: JSON.stringify({ version: 1, id: bindingId, baseUrl, authMode: "keyless" }) }), { mode: 0o600 });
-	const customProvider = { baseUrl, authMode: "keyless", credentialBindingId: bindingId, models: [{ id: "m", context: 128000, maxTokens: 4000 }, { id: "m2", context: 128000, maxTokens: 4000 }] };
+	const customProvider = { baseUrl, authMode: "keyless", credentialBindingId: bindingId, models: [{ id: "m", context: 128000, maxTokens: 4000 }, { id: "claude-m2", context: 128000, maxTokens: 4000 }] };
 	fs.writeFileSync(path.join(data, "settings.json"), JSON.stringify({ version: 1, models: { strong: slot, cheap: slot, vision: slot }, customProvider, graph: { enabled: false } }));
 
 	const nextEnv = { PATH: process.env.PATH, HOME: scratch, PORT: String(nextPort), HOSTNAME: "127.0.0.1", NODE_ENV: "production", LH_DATA_DIR: data, LH_AUTH_FILE: authFile, LH_IGNORE_ENV_KEYS: "1", NEXT_TELEMETRY_DISABLED: "1", LH_DESKTOP_SERVER: "1", LH_DESKTOP_API_SECRET: secret };
@@ -454,24 +456,24 @@ try {
 	{
 		await page.waitForSelector('[data-testid="stats-model"]', { visible: true });
 		await page.click('[data-testid="stats-model"]');
-		await page.waitForSelector('[data-testid="model-option-m2"]', { visible: true, timeout: 20_000 });
+		await page.waitForSelector('[data-testid="model-option-claude-m2"]', { visible: true, timeout: 20_000 });
 		const listed = await page.$$eval('[data-testid^="model-option-"]', (elements) => elements.map((element) => element.dataset.testid).sort());
-		assert.deepEqual(listed, ["model-option-m", "model-option-m2"]);
+		assert.deepEqual(listed, ["model-option-claude-m2", "model-option-m"]);
 		assert.equal(await page.$('[data-testid="setup-cta"]'), null, "setup CTA must be absent");
 		const text = await bodyText();
 		assert.ok(!text.includes("Set up your models") && !/can.t load your models/i.test(text), `setup or load error shown: ${text.slice(0, 300)}`);
 		await shot("model-menu");
-		await page.click('[data-testid="model-option-m2"]');
-		await waitFor("tutor chat model m2", async () => (await tutorRecord()).settings?.model?.id === "m2");
+		await page.click('[data-testid="model-option-claude-m2"]');
+		await waitFor("tutor chat model claude-m2", async () => (await tutorRecord()).settings?.model?.id === "claude-m2");
 		const before = modelServer.requests.length;
 		const echoes = await echoCount();
 		await send("Model check please");
 		await waitFor("model request", async () => modelServer.requests.slice(before).some((request) => request.prompt === "Model check please"));
 		const request = modelServer.requests.slice(before).find((entry) => entry.prompt === "Model check please");
 		await waitFor("model check reply", async () => (await echoCount()) > echoes, 30_000);
-		assert.equal(request.model, "m2");
+		assert.equal(request.model, "claude-m2");
 		await shot("model-m2");
-		pass("8 models: both listed, no setup CTA, m2 stored on the Tutor and sent to the model");
+		pass("8 models: both listed, no setup CTA, claude-m2 stored on the Tutor and sent to the model");
 	}
 
 	// Scenario 9: a graded check shows as a choice dock, the answer reaches the model.
@@ -485,6 +487,8 @@ try {
 		const dock = await page.$eval('[data-testid="question-dock"]', (element) => element.innerText);
 		assert.ok(dock.includes("Which fruit is yellow?") && dock.includes("I don't know"), dock);
 		assert.equal((await bodyText()).split("Which fruit is yellow?").length - 1, 1, "question must appear once, in the dock");
+		await waitText("EXPLAINFIRST ripe fruit changes color.");
+		assert.ok(modelServer.requests.at(-1).tools.includes("send_to_user"), "the Tutor offers the output tool to Claude models");
 		await shot("question-dock");
 		await page.evaluate(() => [...document.querySelectorAll('[data-testid="question-dock"] [role=radio]')].find((element) => element.innerText.includes("Banana")).click());
 		await page.waitForSelector('[data-testid="question-dock"] [role=radio][aria-checked=true]');
@@ -502,7 +506,7 @@ try {
 		assert.doesNotMatch(followUp.toolResult, /Cherry|Plum/, followUp.toolResult);
 		assert.match(followUp.toolResult, /Ripe bananas are yellow/, followUp.toolResult);
 		assert.equal(await page.$('[data-testid="question-dock"]'), null, "dock must close after answering");
-		pass("9 multiple choice: 3 options in the dock, chosen option and reasoning reach the model");
+		pass("9 multiple choice: explanation shown with the question, 3 options in the dock, chosen option and reasoning reach the model");
 	}
 
 	// Scenario 10: research awaits the brief, one final answer.
