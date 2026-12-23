@@ -134,6 +134,7 @@ export function useChatSession({ chatId, initialMessages, initialError, initiall
 	const stop = useCallback(() => model.stop(), [model]);
 	const clearError = useCallback(() => model.clearError(), [model]);
 	const resumeStream = useCallback(() => void model.resumeStream(), [model]);
+	const recoverDroppedStream = useCallback(() => void model.recoverDroppedStream(), [model]);
 
 	return {
 		messages: state.messages,
@@ -170,6 +171,7 @@ export function useChatSession({ chatId, initialMessages, initialError, initiall
 		stop,
 		clearError,
 		resumeStream,
+		recoverDroppedStream,
 		setReattachSettled,
 	};
 }

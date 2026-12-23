@@ -115,8 +115,7 @@ const api = async (method, route, body) => {
 
 const startModel = async () => {
 	const requests = [];
-	let releaseSlow;
-	const slowGate = new Promise((resolve) => { releaseSlow = resolve; });
+	let releaseSlow = () => {};
 	const textOf = (message) => !message ? "" : typeof message.content === "string" ? message.content : (message.content ?? []).map((part) => part.text ?? "").join("");
 	const lastUserText = (messages) => textOf([...messages].reverse().find((message) => message.role === "user"));
 	const quizArguments = JSON.stringify({
@@ -173,7 +172,7 @@ const startModel = async () => {
 			await delay(slow ? 50 : plan.pause ? 0 : 400);
 		}
 		if (slow) {
-			await Promise.race([slowGate, delay(60_000)]);
+			await Promise.race([new Promise((resolve) => { releaseSlow = resolve; }), delay(60_000)]);
 			send({ content: "and ends." });
 		}
 		send({}, "stop", { usage: { prompt_tokens: 2, completion_tokens: 2 } });
@@ -393,6 +392,26 @@ try {
 		await waitFor("follow up reply", async () => (await bodyText()).split("echo.").length - 1 >= 2, 30_000);
 		await shot("usable-after-restart");
 		pass("6 mid-turn drop: error/reconnect shown, prompt sent once, usable after relay restart");
+	}
+
+	// Scenario 6b: an outage that outlasts the phone's request queue, with the turn finishing meanwhile.
+	{
+		const before = modelServer.requests.length;
+		const answers = (await bodyText()).split("Slow reply begins and ends.").length - 1;
+		await send("SLOWREPLY during a long outage");
+		await waitFor("second slow reply", async () => (await bodyText()).split("Slow reply begins").length - 1 > answers, 30_000);
+		await stopOwnedSmokeServer(owned.findLast((child) => child.spawnargs?.includes("relay/server.ts")));
+		await waitText("Still working on your computer", 40_000);
+		assert.ok(!(await bodyText()).includes("Something went wrong"), "the drop is not shown as a failure");
+		await shot("long-outage");
+		modelServer.releaseSlow();
+		await delay(1500);
+		await startRelay();
+		await waitFor("answer adopted after the outage", async () => (await bodyText()).split("Slow reply begins and ends.").length - 1 === answers + 1, 60_000);
+		await waitGone("Still working on your computer", 15_000);
+		assert.equal(modelServer.requests.slice(before).filter((request) => request.prompt.includes("long outage")).length, 1);
+		await shot("long-outage-recovered");
+		pass("6b long outage: calm status shown, finished answer appears on reconnect, prompt sent once");
 	}
 
 	const tutorId = chatsBefore[0].id;

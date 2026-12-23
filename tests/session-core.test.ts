@@ -776,6 +776,46 @@ describe("truncated stream recovery", () => {
 		assert.equal(m.getState().error?.message, "The connection dropped before the turn completed.");
 	});
 
+	it("replays the turn on each reconnect after recovery gave up, without retrying the input", async () => {
+		let streams = 0;
+		let posts = 0;
+		const m = model({ fetch: dietFetch({ userText: "go", settledMessages: [assistantMsg("saved-complete", "complete")], onPost: () => posts++, stream: () => ++streams <= 3 ? truncated() : completed() }) });
+		await m.send({ type: "text", text: "go" });
+		assert.equal(m.status, "error");
+		await m.recoverDroppedStream();
+		assert.equal(streams, 3);
+		assert.equal(m.getState().error?.message, "The connection dropped before the turn completed.");
+		await m.recoverDroppedStream();
+		assert.equal(streams, 4);
+		assert.equal(posts, 1);
+		assert.equal(m.status, "ready");
+		assert.equal(m.getState().error, null);
+		assert.equal(m.getState().messages.at(-1)!.parts.at(-1)!.text, "complete");
+	});
+
+	it("adopts the saved answer on reconnect when the turn settled while offline", async () => {
+		let streams = 0;
+		const m = model({ fetch: dietFetch({ userText: "go", settledMessages: [assistantMsg("saved-complete", "complete")], stream: () => ++streams <= 2 ? truncated() : sseResponse({ type: "turn-settled" }, "[DONE]") }) });
+		await m.send({ type: "text", text: "go" });
+		assert.equal(m.status, "error");
+		await m.recoverDroppedStream();
+		assert.equal(m.status, "ready");
+		assert.equal(m.getState().error, null);
+		assert.equal(m.getState().messages.at(-1)!.parts.at(-1)!.text, "complete");
+	});
+
+	it("leaves other errors and healthy sessions alone on reconnect", async () => {
+		let requests = 0;
+		const m = model({ fetch: async () => { requests++; return new Response("request refused", { status: 500 }); } });
+		await m.recoverDroppedStream();
+		assert.equal(requests, 0);
+		await m.send({ type: "text", text: "go" });
+		const before = requests;
+		await m.recoverDroppedStream();
+		assert.equal(requests, before);
+		assert.equal(m.getState().error?.message, "request refused");
+	});
+
 	it("reports the approved connection error when the recovery record read fails", async () => {
 		let reads = 0;
 		const m = model({ fetch: async (url) => {

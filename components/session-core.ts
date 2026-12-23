@@ -126,7 +126,7 @@ async function turnInFlight(model: SessionModel): Promise<boolean | null> {
 	}
 }
 
-const STREAM_DROPPED = "The connection dropped before the turn completed.";
+export const STREAM_DROPPED = "The connection dropped before the turn completed.";
 
 /** Mark transport failures without confusing JSON/application bugs with drops. */
 class StreamReadError extends Error {
@@ -918,6 +918,15 @@ export class SessionModel {
 			this.setError(!allowRecovery && err instanceof StreamReadError ? STREAM_DROPPED : (err as Error).message);
 			this.setStatus("error");
 		}
+	}
+
+	/** The connection is back after a drop ended recovery: replay the turn, or
+	 *  adopt its saved answer if it settled meanwhile. A new drop restores the
+	 *  same error, so the next reconnect tries again. Never resends input. */
+	async recoverDroppedStream(): Promise<void> {
+		if (this.statusValue !== "error" || this.errorValue?.message !== STREAM_DROPPED) return;
+		this.setError(null);
+		await this.resumeStream(true, false);
 	}
 
 	/**
