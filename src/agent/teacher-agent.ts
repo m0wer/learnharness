@@ -239,10 +239,10 @@ function emptyLengthErrorMessage(model: Model<Api>): string {
 
 const EMPTY_STOP_ERROR = "The model returned an empty reply. The provider may have declined the request without saying so. Retry, or switch to another model.";
 
-/** Ending empty is correct once send_to_user delivered this turn's reply. */
+/** Ending empty is correct once send_to_user delivered a reply to the learner's latest message or answer. */
 function deliveredBySendToUser(messages: Context["messages"]): boolean {
-	const turnStart = messages.findLastIndex((message) => message.role === "user");
-	return messages.slice(turnStart + 1).some((message) => message.role === "toolResult" && message.toolName === SEND_TO_USER_TOOL && !message.isError);
+	const latestInput = messages.findLastIndex((message) => message.role === "user" || (message.role === "toolResult" && (QUESTION_TOOLS as readonly string[]).includes(message.toolName)));
+	return messages.slice(latestInput + 1).some((message) => message.role === "toolResult" && message.toolName === SEND_TO_USER_TOOL && !message.isError);
 }
 
 function normalizeEmptyLengthResponse(message: AssistantMessage, model: Model<Api>): AssistantMessage {

@@ -31,7 +31,7 @@ process.env.OPENROUTER_API_KEY = "test-key-presence-gate";
 fs.writeFileSync(process.env.LH_AUTH_FILE, "{}");
 
 const { SessionModel } = await import("../components/session-core.ts");
-const { createPracticeAgent, createProberAgent, createTeacherAgent } = await import("../src/agent/teacher-agent.ts");
+const { createPracticeAgent, createProberAgent, createTeacherAgent, createTutorAgent } = await import("../src/agent/teacher-agent.ts");
 const { handleChatRequest } = await import("../src/server/chat-handler.ts");
 const { runningTurn } = await import("../src/server/turn-runs.ts");
 const { chatStore } = await import("../src/store/chats.ts");
@@ -329,6 +329,28 @@ describe("empty length-truncated foreground turns (issue #642)", () => {
 		const messages = chatStore.getChat(chat.id)!.messages;
 		assert.match(JSON.stringify(messages), /Message received for display/);
 		assert.equal(endsInFailedTurn(messages), false);
+	});
+
+	it("does not excuse an empty reply to an answer because an earlier reply was delivered", async () => {
+		const { engine } = scripted(
+			[
+				() => fauxAssistantMessage([
+					fauxToolCall("send_to_user", { message: "Delivered." }, { id: "send-1" }),
+					fauxToolCall("probe", { question: "Q?", options: [{ label: "Yes", value: "y" }, { label: "No", value: "n" }], explanation: "E.", correctAnswer: "y" }, { id: "probe-1" }),
+				], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([], { stopReason: "stop" }),
+			],
+			{ provider: CUSTOM_PROVIDER.id, id: "claude-fixture" },
+		);
+		const chat = createConfiguredChat("Test: empty reply to an answer");
+		const tutor: AgentFactory = (opts) => createTutorAgent({ chatId: chat.id, chatStore }, { ...opts, engine });
+
+		assert.equal((await turn(engine, chat.id, { type: "text", text: "hi" }, tutor)).status, 200);
+		const answer = { kind: "quiz", tool: "probe", questionText: "Q?", dontKnow: true, answers: [] };
+		assert.equal((await turn(engine, chat.id, { type: "answer", toolCallId: "probe-1", answer }, tutor)).status, 200);
+		const messages = chatStore.getChat(chat.id)!.messages;
+		assert.match(JSON.stringify(messages), /Message received for display/);
+		assert.equal(endsInFailedTurn(messages), true);
 	});
 
 	it("protects prober and practice foreground agents identically", async () => {

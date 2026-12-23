@@ -38,7 +38,7 @@ after(() => {
 const { sendToUserTool } = await import("../src/agent/tools/send-to-user.ts");
 const { practiceTools } = await import("../src/agent/tools/practice.ts");
 const { NARRATION_BLOCK_REASON, NARRATION_GUARD_MAX_BLOCKS, SEND_TO_USER_DELIVERY_RULE } = await import("../src/agent/narration-guard.ts");
-const { bareQuestionTools, createProberAgent, createTeacherAgent, createPracticeAgent, composeInstructions } = await import("../src/agent/teacher-agent.ts");
+const { bareQuestionTools, createProberAgent, createTeacherAgent, createPracticeAgent, createTutorAgent, composeInstructions } = await import("../src/agent/teacher-agent.ts");
 const { SEND_TO_USER_TOOL, activeProblemOf, asAgentMessages, danglingQuestionOf, newUserMessage, sendToUserText, toLlmMessages, userFacingTextOf } = await import("../src/core/native-messages.ts");
 const { coverageOf, messageFingerprint, messageViewLines, teacherProseBlocks } = await import("../src/core/coverage.ts");
 const { projectView } = await import("../src/core/view.ts");
@@ -63,6 +63,7 @@ const factories = {
 	prober: (opts: AgentBuildOptions) => createProberAgent({ chatId, chatStore, jobStore, deliver: () => {}, spawn: () => {} }, opts),
 	teacher: (opts: AgentBuildOptions) => createTeacherAgent({ chatId, chatStore, jobStore, spawn: () => {} }, opts),
 	practice: (opts: AgentBuildOptions) => createPracticeAgent({ chatId, chatStore }, opts),
+	tutor: (opts: AgentBuildOptions) => createTutorAgent({ chatId, chatStore }, opts),
 };
 
 function outputCall(message: string | number | null = "An explanation.", id = "send-1") {
@@ -98,12 +99,12 @@ describe("send_to_user model gate", () => {
 		["openai", "gpt-4o-mini", false],
 		["anthropic", "opaque-alias", false],
 	] as const) {
-		it(`${provider}/${id}: ${enabled ? "includes" : "omits"} teaching output, never adds it to practice`, () => {
+		it(`${provider}/${id}: ${enabled ? "includes" : "omits"} teaching and tutor output, never adds it to practice`, () => {
 			const { engine } = scripted(provider, id);
 			for (const [kind, factory] of Object.entries(factories)) {
 				const agent = factory({ engine });
 				const offered = enabled && kind !== "practice";
-				const guarded = offered && kind === "teacher";
+				const guarded = offered && (kind === "teacher" || kind === "tutor");
 				const output = agent.state.tools.find((tool) => tool.name === SEND_TO_USER_TOOL);
 				assert.equal(Boolean(output), offered, kind);
 				if (offered) {
