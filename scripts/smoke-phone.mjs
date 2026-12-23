@@ -241,7 +241,8 @@ const send = async (text) => {
 	await page.waitForSelector('[data-testid="composer"] [contenteditable=true]', { visible: true, timeout: 20_000 });
 	await page.waitForFunction(() => ![...document.querySelectorAll('[data-testid="composer"] button')].some((element) => (element.getAttribute("aria-label") || element.innerText.trim()) === "Stop"), { timeout: 30_000 });
 	await page.click('[data-testid="composer"] [contenteditable=true]');
-	await page.keyboard.type(text);
+	if (text.length > 1000) await page.keyboard.sendCharacter(text);
+	else await page.keyboard.type(text);
 	await page.keyboard.press("Enter");
 };
 
@@ -412,6 +413,15 @@ try {
 		assert.equal(modelServer.requests.slice(before).filter((request) => request.prompt.includes("long outage")).length, 1);
 		await shot("long-outage-recovered");
 		pass("6b long outage: calm status shown, finished answer appears on reconnect, prompt sent once");
+	}
+
+	// Scenario 6c: a message too long for one relay record.
+	{
+		const long = `LONGMESSAGE ${"lorem ipsum ".repeat(5000)}ENDOFLONG`;
+		await send(long);
+		await waitFor("model receives the long message", async () => modelServer.requests.some((request) => request.prompt.startsWith("LONGMESSAGE") && request.prompt.includes("ENDOFLONG")), 60_000);
+		await waitFor("reply to the long message", async () => /ENDOFLONG[^]*echo\./.test(await bodyText()), 30_000);
+		pass("6c long message: 60 KB prompt reached the model whole");
 	}
 
 	const tutorId = chatsBefore[0].id;

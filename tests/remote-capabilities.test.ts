@@ -605,10 +605,36 @@ describe("dictation routes", () => {
 		["key write", { method: "PUT", path: "/api/keys/OPENAI_API_KEY", body: body({ key: "k" }) }, undefined],
 		["models refresh", { method: "POST", path: "/api/models" }, undefined],
 		["streamed chat input", { method: "POST", path: "/api/chat" }, streamOf([new Uint8Array(2)])],
+		["streamed chat for another chat", { method: "POST", path: "/api/chat" }, streamOf([utf8Encode(JSON.stringify(chatInput({ type: "text", text: "x" }, OTHER)))])],
+		["streamed chat with images", { method: "POST", path: "/api/chat" }, streamOf([utf8Encode(JSON.stringify(chatInput({ type: "text", text: "x", images: [] })))])],
+		["streamed steer for another chat", { method: "POST", path: `/api/chats/${OTHER}/steer` }, streamOf([utf8Encode(JSON.stringify({ input: { type: "steer", id: "s", text: "x" } }))])],
 		["streamed tutor settings", { method: "PUT", path: `/api/chats/${T}/settings` }, streamOf([new Uint8Array(2)])],
 		["streamed GET", { method: "GET", path: "/api/models" }, streamOf([new Uint8Array(2)])],
 		["streamed stub", { method: "GET", path: "/api/themes" }, streamOf([new Uint8Array(2)])],
 	];
+	const chunked = (value: unknown) => {
+		const bytes = utf8Encode(JSON.stringify(value));
+		const chunks: Uint8Array[] = [];
+		for (let i = 0; i < bytes.length; i += 28 * 1024) chunks.push(bytes.slice(i, i + 28 * 1024));
+		return streamOf(chunks);
+	};
+
+	it("forwards a long streamed chat message split inside multibyte characters", async () => {
+		const { run, proxied } = fixture();
+		const input = chatInput({ type: "text", text: "é€😀".repeat(20_000) });
+		const res = await run({ method: "POST", path: "/api/chat", stream: true }, undefined, chunked(input));
+		assert.equal(res.status, 200);
+		assert.equal(proxied().length, 1);
+		assert.deepEqual(JSON.parse(proxied()[0]!.body!), input);
+	});
+
+	it("413s a streamed chat message over 1 MB without sending it", async () => {
+		const { run, proxied } = fixture();
+		const res = await run({ method: "POST", path: "/api/chat", stream: true }, undefined, chunked(chatInput({ type: "text", text: "x".repeat(1024 * 1024) })));
+		assert.equal(res.status, 413);
+		assert.deepEqual(proxied(), []);
+	});
+
 	for (const [name, req, stream] of refused) {
 		it(`refuses ${name} without sending anything to the app`, async () => {
 			const { run, proxied } = fixture();

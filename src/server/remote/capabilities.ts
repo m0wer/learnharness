@@ -25,6 +25,8 @@ export type RemoteExecutor = (request: ReqMessage, options: ExecuteOptions) => P
 const DESKTOP_HEADER = "x-learnharness-desktop";
 const MAX_PROJECTED_BYTES = 32 * 1024 * 1024;
 const MAX_FRAME_BYTES = 64 * 1024;
+const MAX_STREAMED_TEXT_BYTES = 1024 * 1024;
+const STREAMED_TEXT_PATH = /^\/api\/(?:chat|chats\/[A-Za-z0-9_-]+\/steer)$/;
 const TUTOR_CACHE_MS = 3000;
 const SEGMENT = /^[A-Za-z0-9_-]+$/;
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -120,7 +122,10 @@ function jsonBody(text: string | undefined): unknown {
 	}
 }
 
-function bodyText(request: ReqMessage): string | undefined {
+type TextRequest = ReqMessage & { streamedText?: string };
+
+function bodyText(request: TextRequest): string | undefined {
+	if (request.streamedText !== undefined) return request.streamedText;
 	if (request.body === undefined) return undefined;
 	try {
 		const bytes = decodeB64u(request.body);
@@ -364,7 +369,7 @@ function proxy(method: string, target: string, shape: Shape = RAW, extra: { body
 	return { kind: "proxy", method, target, shape, ...(extra.body !== undefined ? { body: JSON.stringify(extra.body) } : {}), ...(extra.sse ? { sse: true } : {}) };
 }
 
-function chatInputBody(request: ReqMessage, chatId: string): { chatId: string; input: unknown } {
+function chatInputBody(request: TextRequest, chatId: string): { chatId: string; input: unknown } {
 	const body = jsonBody(bodyText(request));
 	if (!isObject(body) || Object.keys(body).some((key) => key !== "chatId" && key !== "input")) throw badRequest("Unexpected body.");
 	if (body.chatId !== chatId) throw refuse();
@@ -376,7 +381,7 @@ function chatInputBody(request: ReqMessage, chatId: string): { chatId: string; i
 	return { chatId, input: validated(() => parseChatInput(body.input)) };
 }
 
-function inputOnlyBody(request: ReqMessage, types: Set<string>, parse: (input: unknown) => unknown): { input: unknown } {
+function inputOnlyBody(request: TextRequest, types: Set<string>, parse: (input: unknown) => unknown): { input: unknown } {
 	const body = jsonBody(bodyText(request));
 	if (!isObject(body) || Object.keys(body).some((key) => key !== "input") || !isObject(body.input)) throw badRequest("Unexpected body.");
 	if (typeof body.input.type !== "string" || !types.has(body.input.type)) throw refuse();
@@ -393,7 +398,7 @@ function artifactUiBody(request: ReqMessage): { input: { messageId: string; inve
 	return { input: { messageId: input.messageId, inverted: input.inverted } };
 }
 
-async function planChat(ctx: Ctx, request: ReqMessage, segments: string[], query: string): Promise<Plan> {
+async function planChat(ctx: Ctx, request: TextRequest, segments: string[], query: string): Promise<Plan> {
 	const { method } = request;
 	if (segments.length === 2) {
 		if (query) throw refuse();
@@ -457,7 +462,7 @@ function planPhone(ctx: Ctx, request: ReqMessage, segments: string[], query: str
 	return { kind: "upload", run: () => receiveUpload(query, ctx.body, ctx.signal, uploads) };
 }
 
-async function plan(ctx: Ctx, request: ReqMessage, uploads?: UploadOptions): Promise<Plan> {
+async function plan(ctx: Ctx, request: TextRequest, uploads?: UploadOptions): Promise<Plan> {
 	const parsed = parseTarget(request.path, ctx.origin);
 	if (!parsed) throw notFound();
 	const { segments, query } = parsed;
@@ -501,7 +506,7 @@ function reply(status: number, json: unknown): RemoteResponse {
 	return { status, contentType: "application/json", body: new Response(JSON.stringify(json)).body };
 }
 
-async function readBounded(body: ReadableStream<Uint8Array> | null): Promise<string> {
+async function readBounded(body: ReadableStream<Uint8Array> | null, limit = MAX_PROJECTED_BYTES, tooLarge = new Reply(502, { error: "The reply from the app was too large." })): Promise<string> {
 	if (!body) return "";
 	const reader = body.getReader();
 	const chunks: Uint8Array[] = [];
@@ -510,9 +515,9 @@ async function readBounded(body: ReadableStream<Uint8Array> | null): Promise<str
 		const { done, value } = await reader.read();
 		if (done) break;
 		size += value.length;
-		if (size > MAX_PROJECTED_BYTES) {
+		if (size > limit) {
 			await reader.cancel();
-			throw new Reply(502, { error: "The reply from the app was too large." });
+			throw tooLarge;
 		}
 		chunks.push(value);
 	}
@@ -581,18 +586,24 @@ function filterEvents(body: ReadableStream<Uint8Array>, chatId: string): Readabl
 	);
 }
 
+async function withStreamedText(request: ReqMessage, body: ReadableStream<Uint8Array>): Promise<TextRequest> {
+	const streamedText = await readBounded(body, MAX_STREAMED_TEXT_BYTES, new Reply(413, { error: "The message is too long. The limit is 1 MB." }));
+	return { ...request, streamedText };
+}
+
 const defaultFetch: typeof fetch = (input, init) => fetch(input, init);
 
 export const executeRemoteRequest: RemoteExecutor = async (request, options) => {
 	const ctx: Ctx = { origin: options.origin, secret: options.secret, signal: options.signal, fetchImpl: options.fetchImpl ?? defaultFetch, body: options.body };
 	const messageErrors = typeof request.path === "string" && request.path.startsWith("/api/stt/");
 	try {
-		const chosen = await plan(ctx, request, options.uploads);
+		const streamedText = options.body !== undefined && request.method === "POST" && STREAMED_TEXT_PATH.test(request.path);
+		const chosen = await plan(ctx, streamedText ? await withStreamedText(request, options.body!) : request, options.uploads);
 		if (chosen.kind === "upload") {
 			const result = await chosen.run();
 			return reply(result.status, result.json);
 		}
-		if (options.body && !(chosen.kind === "proxy" && chosen.audio)) {
+		if (options.body && !streamedText && !(chosen.kind === "proxy" && chosen.audio)) {
 			void options.body.cancel().catch(() => undefined);
 			throw badRequest("This request takes no body.");
 		}
