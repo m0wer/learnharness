@@ -288,6 +288,49 @@ describe("empty length-truncated foreground turns (issue #642)", () => {
 		});
 	}
 
+	it("surfaces an empty stop from a custom endpoint as a retryable error", async () => {
+		const { engine } = scripted(
+			[
+				() => fauxAssistantMessage([], { stopReason: "stop" }),
+				() => fauxAssistantMessage([fauxThinking("Reasoned, then nothing.")], { stopReason: "stop" }),
+				() => fauxAssistantMessage("Answered after retry."),
+			],
+			{ provider: CUSTOM_PROVIDER.id },
+		);
+		const chat = createConfiguredChat("Test: custom endpoint empty stop");
+
+		for (const input of [{ type: "text", text: "hi" }, { type: "retry" }]) {
+			assert.equal((await turn(engine, chat.id, input)).status, 200);
+			const messages = chatStore.getChat(chat.id)!.messages;
+			const last = messages.at(-1);
+			assert.equal(last?.role, "assistant");
+			assert.equal(last.stopReason, "error");
+			assert.match(last.errorMessage ?? "", /empty reply/i);
+			assert.equal(endsInFailedTurn(messages), true);
+		}
+
+		assert.equal((await turn(engine, chat.id, { type: "retry" })).status, 200);
+		const messages = chatStore.getChat(chat.id)!.messages;
+		assert.equal(endsInFailedTurn(messages), false);
+		assert.match(JSON.stringify(messages.at(-1)), /Answered after retry/);
+	});
+
+	it("accepts an empty custom endpoint stop after send_to_user delivered the reply", async () => {
+		const { engine } = scripted(
+			[
+				() => fauxAssistantMessage([fauxToolCall("send_to_user", { message: "Delivered." }, { id: "send-1" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([], { stopReason: "stop" }),
+			],
+			{ provider: CUSTOM_PROVIDER.id, id: "claude-fixture" },
+		);
+		const chat = createConfiguredChat("Test: delivered, then empty stop");
+
+		assert.equal((await turn(engine, chat.id, { type: "text", text: "hi" })).status, 200);
+		const messages = chatStore.getChat(chat.id)!.messages;
+		assert.match(JSON.stringify(messages), /Message received for display/);
+		assert.equal(endsInFailedTurn(messages), false);
+	});
+
 	it("protects prober and practice foreground agents identically", async () => {
 		const probeEngine = scripted([
 			() => fauxAssistantMessage([fauxThinking("Prober ran out of output tokens.")], { stopReason: "length" }),

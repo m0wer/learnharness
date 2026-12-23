@@ -8,6 +8,7 @@ import {
 	createAssistantMessageEventStream,
 	type Api,
 	type AssistantMessage,
+	type Context,
 	type Model,
 	type StreamFunction,
 	type Usage,
@@ -40,7 +41,7 @@ import { createReadTool, readTool } from "./tools/read.ts";
 import { quizInputObject, quizInputProblems } from "../core/question-core.ts";
 import { QUERY_SESSIONS_TOOL, QUESTION_TOOLS, TOGGLEABLE_TOOLS, type EnabledTools } from "../core/pending.ts";
 import type { PluginToolContext } from "../core/plugins.ts";
-import { toLlmMessages, nativeInputCause, PRACTICE_PROBLEM_TOOL } from "../core/native-messages.ts";
+import { toLlmMessages, nativeInputCause, PRACTICE_PROBLEM_TOOL, SEND_TO_USER_TOOL } from "../core/native-messages.ts";
 import type { ChatGPTRequestCycle } from "./chatgpt-request-cycle.ts";
 import { usageWasAdmitted } from "./subscription-request-cycle.ts";
 import { PluginQuestionLedger, type NativePluginQuestionContribution } from "./plugin-question-tools.ts";
@@ -219,8 +220,7 @@ function makeQuestionStopper(kind: AgentKind) {
 	};
 }
 
-function isEmptyLengthResponse(message: AssistantMessage): boolean {
-	if (message.stopReason !== "length") return false;
+function hasNoReply(message: AssistantMessage): boolean {
 	return !message.content.some(
 		(block) =>
 			block.type === "toolCall" ||
@@ -237,13 +237,25 @@ function emptyLengthErrorMessage(model: Model<Api>): string {
 	return `The model hit an output limit before this response produced a reply. Lower the thinking level if supported.${customGuidance} If Retry isn't available, send a new message to continue.`;
 }
 
+const EMPTY_STOP_ERROR = "The model returned an empty reply. The provider may have declined the request without saying so. Retry, or switch to another model.";
+
+/** Ending empty is correct once send_to_user delivered this turn's reply. */
+function deliveredBySendToUser(messages: Context["messages"]): boolean {
+	const turnStart = messages.findLastIndex((message) => message.role === "user");
+	return messages.slice(turnStart + 1).some((message) => message.role === "toolResult" && message.toolName === SEND_TO_USER_TOOL && !message.isError);
+}
+
 function normalizeEmptyLengthResponse(message: AssistantMessage, model: Model<Api>): AssistantMessage {
-	if (!isEmptyLengthResponse(message)) return message;
-	return {
-		...message,
-		stopReason: "error",
-		errorMessage: emptyLengthErrorMessage(model),
-	};
+	if (message.stopReason !== "length" || !hasNoReply(message)) return message;
+	return { ...message, stopReason: "error", errorMessage: emptyLengthErrorMessage(model) };
+}
+
+/** Custom endpoints can translate a provider refusal into a plain `stop`, so
+ *  an empty one is an error there. Built-in providers report refusals. */
+function normalizeEmptyResponse(message: AssistantMessage, model: Model<Api>, context: Context): AssistantMessage {
+	if (message.stopReason !== "stop") return normalizeEmptyLengthResponse(message, model);
+	if (model.provider !== CUSTOM_PROVIDER.id || !hasNoReply(message) || deliveredBySendToUser(context.messages)) return message;
+	return { ...message, stopReason: "error", errorMessage: EMPTY_STOP_ERROR };
 }
 
 /**
@@ -253,8 +265,9 @@ function normalizeEmptyLengthResponse(message: AssistantMessage, model: Model<Ap
  * surface it as a retryable provider error instead of ending the turn
  * silently. Partial visible text and truncated tool calls pass through
  * untouched (pi-agent-core handles truncated tool calls via error results).
+ * Empty `stop` responses from custom endpoints get the same treatment.
  */
-function guardEmptyLengthStream(streamFn: StreamFunction): StreamFunction {
+function guardEmptyResponseStream(streamFn: StreamFunction): StreamFunction {
 	return (model, context, options) => {
 		const source = streamFn(model, context, options);
 		const output = createAssistantMessageEventStream();
@@ -264,7 +277,7 @@ function guardEmptyLengthStream(streamFn: StreamFunction): StreamFunction {
 				for await (const event of source) {
 					if (event.type === "done") {
 						terminal = true;
-						const normalized = normalizeEmptyLengthResponse(event.message, model);
+						const normalized = normalizeEmptyResponse(event.message, model, context);
 						output.push(
 							normalized === event.message
 								? event
@@ -277,7 +290,7 @@ function guardEmptyLengthStream(streamFn: StreamFunction): StreamFunction {
 				}
 				if (!terminal) {
 					const final = await source.result();
-					output.end(normalizeEmptyLengthResponse(final, model));
+					output.end(normalizeEmptyResponse(final, model, context));
 					return;
 				}
 			} catch (err) {
@@ -364,7 +377,7 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 			tools: contributions ? [...builtinTools, ...contributions.tools, ...(questionLedger?.tools ?? []), ...problemTools] : builtinTools,
 			messages: opts.messages ?? [],
 		},
-		streamFn: guardEmptyLengthStream(engine.streamFn),
+		streamFn: guardEmptyResponseStream(engine.streamFn),
 		...(providerEvents ? { onProviderStreamEvent: providerEvents } : {}),
 		// Both policies share the SDK hook: preserve delivered-prose tracking
 		// and exact plugin occurrence binding rather than overwriting either.
