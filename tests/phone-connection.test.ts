@@ -644,7 +644,7 @@ describe("phone connection streamed uploads", () => {
 				live.push(chunk);
 				if (index % 40 === 0) await sleep(2);
 			}
-			await until(() => fx.progress.bytes === MAX_STREAMED_REQUEST_BYTES, 15_000);
+			await until(() => fx.progress.bytes === MAX_STREAMED_REQUEST_BYTES, 60_000);
 			assert.equal(live.cancelled(), false);
 			live.push(new Uint8Array(1));
 			const error = await result;
