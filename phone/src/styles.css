@@ -72,6 +72,7 @@
 }
 
 .lh-phone-stats [data-testid="model-control"] {
+	flex: 0 1 auto;
 	min-width: 0;
 }
 
