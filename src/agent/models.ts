@@ -28,6 +28,7 @@ import { ANTIGRAVITY_PROVIDER } from "./antigravity/constants.ts";
 import { rejectAntigravityStream } from "./antigravity/provider.ts";
 import { nativeSubscriptionId, nativeSubscriptionModel } from "./subscription-bridge.ts";
 import { nativeSubscriptionStream } from "./subscription-stream.ts";
+import { withRefusalFallback } from "./refusal-fallback.ts";
 
 /** App identity is immutable and shared by Models and every native Agent.
  * Agent's default Pi attribution otherwise overrides the Models identity. */
@@ -241,6 +242,27 @@ export function piEngineForSpec(spec: ResolvedModelSpec, background: boolean | (
 	// ACP is an independent managed agent, not a Pi API transport. Keep model
 	// metadata for the app's configuration and refuse accidental raw calls.
 	if (model.provider === ANTIGRAVITY_PROVIDER) return { model, level, streamFn: rejectAntigravityStream };
+	const customStream = withRefusalFallback(
+		spec.id,
+		(id) => piModels().getModel(spec.provider, id) !== undefined,
+		(id, requestModel, context, requestOptions) => {
+			// Revalidate before EVERY upstream model operation, including later
+			// tool-loop steps. Resolve thinking from the ORIGINAL preference (or
+			// existing default order), not a previous metadata snapshot's clamp.
+			// Pi retains the setup of an operation already in flight.
+			const current = piModels();
+			const currentModel = current.getModel(spec.provider, id);
+			if (!currentModel) return lazyStream(requestModel, async () => { throw new Error("The selected custom model is unavailable."); });
+			const currentLevel = thinkingPreference
+				? clampThinkingLevel(currentModel, thinkingPreference)
+				: defaultThinkingLevel(currentModel);
+			return current.streamSimple(
+				permitImages(currentModel),
+				context,
+				{ ...requestOptions, reasoning: currentLevel === "off" ? undefined : currentLevel },
+			);
+		},
+	);
 	// A lesson's agent loop can stay alive through many tool calls. Remember
 	// only that this is a custom route, never its configuration for that run.
 	return {
@@ -258,24 +280,7 @@ export function piEngineForSpec(spec: ResolvedModelSpec, background: boolean | (
 				...(retention !== undefined ? { cacheRetention: retention } : {}),
 				reasoning: level === "off" ? undefined : level,
 			};
-			if (custom) {
-				// Revalidate before EVERY upstream model operation, including later
-				// tool-loop steps. Resolve thinking from the ORIGINAL preference (or
-				// existing default order), not a previous metadata snapshot's clamp.
-				// Pi retains the setup of an operation already in flight.
-				const current = piModels();
-				const currentModel = current.getModel(spec.provider, spec.id);
-				if (!currentModel) return lazyStream(requestModel, async () => { throw new Error("The selected custom model is unavailable."); });
-				const currentLevel = thinkingPreference
-					? clampThinkingLevel(currentModel, thinkingPreference)
-					: defaultThinkingLevel(currentModel);
-				const customModel = permitImages(currentModel);
-				return current.streamSimple(
-					customModel,
-					context,
-					{ ...requestOptions, reasoning: currentLevel === "off" ? undefined : currentLevel },
-				);
-			}
+			if (custom) return customStream(requestModel, context, requestOptions);
 			const purpose = typeof background === "function" ? background : () => background;
 			const stream = spec.provider === "chatgpt" ? chatGPTStream(purpose, lifecycle) : nativeId ? nativeSubscriptionStream(models.getProvider(nativeId)!, purpose, lifecycle) : models.streamSimple.bind(models);
 			// Direct Anthropic auth is resolved per request. Keep full replay: Pi's

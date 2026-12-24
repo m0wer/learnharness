@@ -33,6 +33,7 @@ import { practiceTools, createPracticeGate, type PracticeGate, type PracticeTool
 import { pluginProblemTools, isPluginProblemPoseAcknowledgment, type NativePluginProblemContribution } from "./plugin-problem-tools.ts";
 import { healToolRecord, withArgumentHeal } from "./tools/heal.ts";
 import { sendToUserApplies, sendToUserTool } from "./tools/send-to-user.ts";
+import { deliveredBySendToUser, hasNoReply } from "./refusal-fallback.ts";
 import { createQuerySessionsTool } from "./tools/query-sessions.ts";
 import { createGrepSessionsTool, GREP_SESSIONS_TOOL } from "./tools/grep-sessions.ts";
 import type { SessionMemory } from "../core/session-evidence.ts";
@@ -41,7 +42,7 @@ import { createReadTool, readTool } from "./tools/read.ts";
 import { quizInputObject, quizInputProblems } from "../core/question-core.ts";
 import { QUERY_SESSIONS_TOOL, QUESTION_TOOLS, TOGGLEABLE_TOOLS, type EnabledTools } from "../core/pending.ts";
 import type { PluginToolContext } from "../core/plugins.ts";
-import { toLlmMessages, nativeInputCause, PRACTICE_PROBLEM_TOOL, SEND_TO_USER_TOOL } from "../core/native-messages.ts";
+import { toLlmMessages, nativeInputCause, PRACTICE_PROBLEM_TOOL } from "../core/native-messages.ts";
 import type { ChatGPTRequestCycle } from "./chatgpt-request-cycle.ts";
 import { usageWasAdmitted } from "./subscription-request-cycle.ts";
 import { PluginQuestionLedger, type NativePluginQuestionContribution } from "./plugin-question-tools.ts";
@@ -220,14 +221,6 @@ function makeQuestionStopper(kind: AgentKind) {
 	};
 }
 
-function hasNoReply(message: AssistantMessage): boolean {
-	return !message.content.some(
-		(block) =>
-			block.type === "toolCall" ||
-			(block.type === "text" && block.text.trim().length > 0),
-	);
-}
-
 function emptyLengthErrorMessage(model: Model<Api>): string {
 	// The engine's model metadata is not necessarily the limit used by the
 	// provider for this call (custom endpoint pins can change mid-run).
@@ -238,12 +231,6 @@ function emptyLengthErrorMessage(model: Model<Api>): string {
 }
 
 const EMPTY_STOP_ERROR = "The model returned an empty reply. The provider may have declined the request without saying so. Retry, or switch to another model.";
-
-/** Ending empty is correct once send_to_user delivered a reply to the learner's latest message or answer. */
-function deliveredBySendToUser(messages: Context["messages"]): boolean {
-	const latestInput = messages.findLastIndex((message) => message.role === "user" || (message.role === "toolResult" && (QUESTION_TOOLS as readonly string[]).includes(message.toolName)));
-	return messages.slice(latestInput + 1).some((message) => message.role === "toolResult" && message.toolName === SEND_TO_USER_TOOL && !message.isError);
-}
 
 function normalizeEmptyLengthResponse(message: AssistantMessage, model: Model<Api>): AssistantMessage {
 	if (message.stopReason !== "length" || !hasNoReply(message)) return message;
