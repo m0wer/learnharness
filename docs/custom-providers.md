@@ -30,6 +30,10 @@ Positive integer token pins are accepted, including small output limits; blank r
 
 Reasoning support declares a capability; it does not enable execution. The normal Pi effort picker remains available, but **Off may not disable a backend's default thinking**. There is no model-name inference, Ollama preset, thinking-map/compatibility editor, or nonstandard-header editor.
 
+## Fallback model
+
+Some endpoints report a provider refusal as an empty reply. **Settings → Agent → Models → Fallback** picks one model of this endpoint to answer instead. It applies to sessions and background work that use the endpoint, and is off until you choose a model. A reply cut off after visible text is not retried.
+
 ## Images
 
 All custom models are Vision-selectable; reported image-capable models appear first. Choose a backend that actually understands images.

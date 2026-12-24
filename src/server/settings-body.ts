@@ -168,6 +168,12 @@ export function parseAgentSettingsBody(body: unknown): SettingsBodyResult<AgentS
 		}
 		settings.workerRequestConcurrency = raw.workerRequestConcurrency;
 	}
+	if (raw.fallbackModel !== undefined) {
+		if (typeof raw.fallbackModel !== "string" || !raw.fallbackModel.trim()) {
+			return { ok: false, error: "fallbackModel must be a custom endpoint model id" };
+		}
+		settings.fallbackModel = raw.fallbackModel;
+	}
 	if (raw.models !== undefined) {
 		const models = asRecord(raw.models);
 		if (!models) return { ok: false, error: "models must be an object" };

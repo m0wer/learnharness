@@ -37,6 +37,11 @@ describe("parseGeneralSettingsBody", () => {
 });
 
 describe("parseAgentSettingsBody", () => {
+	it("accepts a fallback model id and rejects anything else", () => {
+		assert.deepEqual(parseAgentSettingsBody({ fallbackModel: "claude-opus-5-5" }), { ok: true, settings: { fallbackModel: "claude-opus-5-5" } });
+		for (const fallbackModel of ["", " ", 1, null, {}]) assert.equal(parseAgentSettingsBody({ fallbackModel }).ok, false);
+	});
+
 	it("worker concurrency accepts positive safe integers only; absent resets to the default", () => {
 		for (const value of [1, 8, 100_000, Number.MAX_SAFE_INTEGER]) {
 			assert.deepEqual(parseAgentSettingsBody({ workerRequestConcurrency: value, tools: { research: false } }), {

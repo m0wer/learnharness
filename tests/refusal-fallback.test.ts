@@ -1,4 +1,4 @@
-/** An empty reply from a custom endpoint is retried on a model that refuses less. */
+/** An empty reply from a custom endpoint is retried on the user's fallback model. */
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -33,16 +33,17 @@ globalThis.fetch = async (_url, init) => {
 };
 after(() => { process.env = originalEnv; globalThis.fetch = originalFetch; fs.rmSync(scratch, { recursive: true, force: true }); });
 
-function configure(ids: string[]) {
+function configure(fallbackModel?: string) {
+	const ids = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5"];
 	const models = ids.map((id) => ({ id, context: 128000, maxTokens: 4000 }));
-	writeSettings({ version: 1, customProvider: authorizeFixture({ baseUrl: "http://custom.test/v1", authMode: "keyless", models }) });
+	writeSettings({ version: 1, ...(fallbackModel ? { agent: { fallbackModel } } : {}), customProvider: authorizeFixture({ baseUrl: "http://custom.test/v1", authMode: "keyless", models }) });
 }
 beforeEach(() => {
 	wire = [];
 	refusing = new Set();
 	reply = (model) => ({ content: `from ${model}` });
 	failWith = undefined;
-	configure(["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-fable-5-2", "m"]);
+	configure("claude-sonnet-5-5");
 });
 
 const user: Message = { role: "user", content: "hi", timestamp: 1 };
@@ -60,43 +61,42 @@ test("a model that answers is asked once", async () => {
 	assert.deepEqual(wire, ["claude-opus-5-6"]);
 });
 
-test("a refusal goes to the 5.5 version, hides the refused thinking, and stays there for the run", async () => {
+test("an empty reply goes to the fallback model without showing the refused thinking", async () => {
 	refusing.add("claude-sonnet-5-6");
-	const engine = engineFor("claude-sonnet-5-6");
-	const { message, events } = await ask(engine);
+	const { message, events } = await ask(engineFor("claude-sonnet-5-6"));
 	assert.equal(message.model, "claude-sonnet-5-5");
 	assert.match(JSON.stringify(message.content), /from claude-sonnet-5-5/);
 	assert.doesNotMatch(events.join(), /SECRETTHOUGHT/);
 	assert.equal(events.filter((event) => event.startsWith('{"type":"start"')).length, 1);
-	await ask(engine);
-	assert.deepEqual(wire, ["claude-sonnet-5-6", "claude-sonnet-5-5", "claude-sonnet-5-5"]);
-	await ask(engineFor("claude-sonnet-5-6"));
-	assert.equal(wire[3], "claude-sonnet-5-6", "a new run tries the chosen model first");
+	assert.deepEqual(wire, ["claude-sonnet-5-6", "claude-sonnet-5-5"]);
 });
 
-test("Fable is the last resort, and a refusal by every model stays empty", async () => {
-	refusing = new Set(["claude-opus-5-6", "claude-opus-5-5"]);
-	assert.equal((await ask(engineFor("claude-opus-5-6"))).message.model, "claude-fable-5-2");
-	refusing.add("claude-fable-5-2");
+test("without a usable fallback the empty reply stands", async () => {
+	refusing = new Set(["claude-opus-5-6", "claude-sonnet-5-5"]);
+	for (const fallback of [undefined, "not-listed"]) {
+		configure(fallback);
+		assert.equal((await ask(engineFor("claude-opus-5-6"))).message.stopReason, "stop");
+	}
+	configure("claude-sonnet-5-5");
+	await ask(engineFor("claude-sonnet-5-5"));
+	assert.deepEqual(wire, ["claude-opus-5-6", "claude-opus-5-6", "claude-sonnet-5-5"]);
 	wire = [];
-	const { message } = await ask(engineFor("claude-opus-5-6"));
-	assert.equal(message.stopReason, "stop");
-	assert.deepEqual(wire, ["claude-opus-5-6", "claude-opus-5-5", "claude-fable-5-2"]);
+	assert.equal((await ask(engineFor("claude-opus-5-6"))).message.stopReason, "stop");
+	assert.deepEqual(wire, ["claude-opus-5-6", "claude-sonnet-5-5"], "a fallback that also refuses is asked once");
 });
 
-test("models the endpoint does not list are skipped", async () => {
-	configure(["claude-opus-5-6", "claude-fable-5-2"]);
+test("a changed fallback reaches the next request of a running engine", async () => {
 	refusing.add("claude-opus-5-6");
-	await ask(engineFor("claude-opus-5-6"));
-	assert.deepEqual(wire, ["claude-opus-5-6", "claude-fable-5-2"]);
+	const engine = engineFor("claude-opus-5-6");
+	await ask(engine);
+	configure("claude-sonnet-5-6");
+	assert.equal((await ask(engine)).message.model, "claude-sonnet-5-6");
 });
 
-test("tool calls, errors and other models are left alone", async () => {
+test("tool calls and errors are left alone", async () => {
 	reply = () => ({ tool_calls: [{ index: 0, id: "call-1", type: "function", function: { name: "web_search", arguments: "{}" } }] });
 	assert.equal((await ask(engineFor("claude-opus-5-6"))).message.stopReason, "toolUse");
-	refusing.add("m");
-	assert.equal((await ask(engineFor("m"))).message.stopReason, "stop");
-	assert.deepEqual(wire, ["claude-opus-5-6", "m"]);
+	assert.deepEqual(wire, ["claude-opus-5-6"]);
 	wire = [];
 	failWith = 400;
 	assert.equal((await ask(engineFor("claude-opus-5-6"))).message.stopReason, "error");

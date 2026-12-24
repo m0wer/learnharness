@@ -88,6 +88,8 @@ let collection: ReturnType<typeof createModels> | undefined;
 interface ProviderSource {
 	sync(models: MutableModels): void;
 	isCustom(id: string): boolean;
+	/** The custom model to ask when another custom model returns an empty reply. */
+	fallbackModel?(): string | undefined;
 }
 let providerSource: ProviderSource | undefined;
 
@@ -244,7 +246,10 @@ export function piEngineForSpec(spec: ResolvedModelSpec, background: boolean | (
 	if (model.provider === ANTIGRAVITY_PROVIDER) return { model, level, streamFn: rejectAntigravityStream };
 	const customStream = withRefusalFallback(
 		spec.id,
-		(id) => piModels().getModel(spec.provider, id) !== undefined,
+		() => {
+			const id = providerSource?.fallbackModel?.();
+			return id && piModels().getModel(spec.provider, id) ? id : undefined;
+		},
 		(id, requestModel, context, requestOptions) => {
 			// Revalidate before EVERY upstream model operation, including later
 			// tool-loop steps. Resolve thinking from the ORIGINAL preference (or

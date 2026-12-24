@@ -377,6 +377,9 @@ export interface AgentSettings {
 	 *  Direct conversations bypass this limit. Positive safe integers only:
 	 *  no arbitrary ceiling, rounding, or clamping. */
 	workerRequestConcurrency?: number;
+	/** Custom endpoint model id asked when another of its models returns an
+	 *  empty reply. Absent = no fallback. */
+	fallbackModel?: string;
 	/** Background-role model/thinking overrides (absent role = config pin). */
 	models?: Partial<Record<BackgroundModelRole, RoleModelOverride>>;
 	/** Tool toggles keyed by tool id (absent key = enabled). User-level
@@ -806,6 +809,7 @@ function sanitizeAgent(raw: Record<string, unknown>): AgentSettings {
 	if (typeof raw.workerRequestConcurrency === "number" && Number.isSafeInteger(raw.workerRequestConcurrency) && raw.workerRequestConcurrency > 0) {
 		out.workerRequestConcurrency = raw.workerRequestConcurrency;
 	}
+	if (typeof raw.fallbackModel === "string" && raw.fallbackModel.trim()) out.fallbackModel = raw.fallbackModel;
 	if (raw.models !== null && typeof raw.models === "object" && !Array.isArray(raw.models)) {
 		const models: Partial<Record<BackgroundModelRole, RoleModelOverride>> = {};
 		for (const [role, override] of Object.entries(raw.models as Record<string, unknown>)) {

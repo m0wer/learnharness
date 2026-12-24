@@ -13,7 +13,7 @@ import { checkAntigravityStatus, refreshRemoteModelCatalog, useModelCatalog } fr
 import { notifySettingsSaved } from "../components/settings-signal.ts";
 import { useModelSetup, savedSlotsConfigured, selectedModelUnavailable, strongKeyless, openModelPicker } from "../components/setup-cta.tsx";
 import { StatsBar } from "../components/stats-bar.tsx";
-import type { ModelCatalogEntry, ModelCatalogHttpResponse, ModelsSettings } from "../src/core/index.ts";
+import type { ModelCatalogEntry, ModelCatalogHttpResponse, AgentSettings, ModelsSettings } from "../src/core/index.ts";
 
 const dom = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, {
@@ -284,6 +284,24 @@ test("settings model menus end at the options and retain guidance for an empty c
 	await answer(1, catalog(false));
 	await click("slot-model-strong");
 	assert.match(element("slot-model-menu-strong").textContent ?? "", /No models — add a provider key in Providers/);
+});
+
+test("the fallback row offers only custom endpoint models and keeps the other agent settings", async () => {
+	installFetch(); await warm();
+	let agent: AgentSettings = { workerRequestConcurrency: 3 };
+	const view = () => <><Reader /><AgentSection agent={agent} models={undefined} graph={undefined} compaction={undefined} onSectionChange={(next) => { agent = next as AgentSettings; return true; }} onModelsChange={() => {}} onCompactionChange={() => true} /></>;
+	await render(view());
+	assert.equal(document.querySelector('[data-testid="fallback-model-row"]'), null, "hidden without a custom endpoint");
+	await answer(1, { ...catalog(), models: [a, { ...b, provider: "custom" }] });
+	assert.equal(element("fallback-model").textContent, "None▾");
+	await click("fallback-model");
+	assert.equal(document.querySelector(`[data-testid="model-option-${a.id}"]`), null);
+	await click("model-option-claude-opus-5-5");
+	assert.deepEqual(agent, { workerRequestConcurrency: 3, fallbackModel: "claude-opus-5-5" });
+	await render(view());
+	assert.equal(element("fallback-model").textContent, "claude-opus-5-5▾");
+	await click("fallback-model-clear");
+	assert.deepEqual(agent, { workerRequestConcurrency: 3 });
 });
 
 for (const chatId of [undefined, "fixture"] as const) test(`${chatId ? "session" : "new-session default"} menus end at the options and retain empty-catalog guidance`, async () => {

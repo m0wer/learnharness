@@ -62,6 +62,7 @@ import { PromptSegmentRow, promptSegmentName } from "./prompt-segment-row";
 import type React from "react";
 import {
 	COMPACTION_THRESHOLD_FLOOR,
+	CUSTOM_PROVIDER,
 	MODEL_SLOTS,
 	QUERY_SESSIONS_TOOL,
 	SEARCH_ENGINES,
@@ -203,6 +204,12 @@ export function composeQuizMechanics(agent: AgentSettings | undefined, mechanics
  *  explicit-off record stays visible as stored. Pure — exported for tests. */
 export function composeGraphTools(agent: AgentSettings | undefined, on: boolean): AgentSettings {
 	return { ...agent, graphTools: { enabled: on } };
+}
+
+/** Compose the custom endpoint's fallback model. undefined removes it. Pure, exported for tests. */
+export function composeFallbackModel(agent: AgentSettings | undefined, id: string | undefined): AgentSettings {
+	const { fallbackModel: _previous, ...rest } = agent ?? {};
+	return id ? { ...rest, fallbackModel: id } : rest;
 }
 
 /** Compose: one slot's model/thinking override. Empty model = absent
@@ -404,7 +411,7 @@ export function AgentSection({
 	const [switchError, setSwitchError] = useState<string | null>(null);
 	/** One open dropdown for the whole section: which slot (or the search
 	 *  row), which kind. */
-	const [openMenu, setOpenMenu] = useState<{ target: ModelSlotName | "search"; kind: "model" | "thinking" | "engine" | "cache" } | null>(null);
+	const [openMenu, setOpenMenu] = useState<{ target: ModelSlotName | "search" | "fallback"; kind: "model" | "thinking" | "engine" | "cache" } | null>(null);
 	const [advancedModels, setAdvancedModels] = useState(false);
 	const [workerConcurrencyError, setWorkerConcurrencyError] = useState<string | null>(null);
 	const menuAnchorRef = useRef<HTMLSpanElement>(null);
@@ -590,6 +597,10 @@ export function AgentSection({
 		compaction === undefined ? null : { version: 1, compaction },
 	).compaction;
 
+	const customModels = catalog?.filter((entry) => entry.provider === CUSTOM_PROVIDER.id);
+	const fallbackModel = agent?.fallbackModel;
+	const fallbackOpen = openMenu?.target === "fallback";
+
 	return (
 		<>
 			<SettingsGroup label="Models" testid="group-models">
@@ -730,6 +741,53 @@ export function AgentSection({
 						</SettingsRow>
 					);
 				})}
+				{(fallbackModel || !!customModels?.length) && (
+					<SettingsRow
+						label="Fallback"
+						hint="Answers when a custom endpoint model returns an empty reply, for example after a refusal"
+						testid="fallback-model-row"
+					>
+						<span ref={fallbackOpen ? menuAnchorRef : undefined} className="relative flex items-center gap-2">
+							{fallbackModel && (
+								<button
+									type="button"
+									data-testid="fallback-model-clear"
+									className="text-xs text-muted-foreground hover:text-foreground"
+									onClick={() => { setOpenMenu(null); onSectionChange(composeFallbackModel(agent, undefined)); }}
+								>Clear</button>
+							)}
+							<MenuTrigger
+								value={fallbackModel ? prettyModel(fallbackModel) : ""}
+								hint={fallbackModel ? `${CUSTOM_PROVIDER.id}:${fallbackModel}` : undefined}
+								emptyLabel="None"
+								ariaLabel="Fallback model"
+								testid="fallback-model"
+								open={fallbackOpen}
+								onClick={() => setOpenMenu(fallbackOpen ? null : { target: "fallback", kind: "model" })}
+								widthClass="min-w-20"
+							/>
+							{fallbackOpen && (
+								<MenuShell
+									preferredSide="down"
+									anchorTestid="fallback-model"
+									testid="fallback-model-menu"
+									onClose={() => { setOpenMenu(null); return "closed"; }}
+									menuClass="flex w-[22rem] flex-col rounded-xl border border-border bg-card p-2 text-xs shadow-xl"
+								>
+									<ModelMenuList
+										models={customModels}
+										effectiveId={fallbackModel}
+										effectiveProvider={CUSTOM_PROVIDER.id}
+										onPick={(entry) => {
+											onSectionChange(composeFallbackModel(agent, entry.id));
+											setOpenMenu(null);
+										}}
+									/>
+								</MenuShell>
+							)}
+						</span>
+					</SettingsRow>
+				)}
 				<ModelCatalogRefreshRow />
 				<SettingsRow
 					label="Concurrent worker requests"
