@@ -24,6 +24,9 @@ const shimmed = new Map([
 	["components/attach-files-button.tsx", "src/shims/attach-files-button.tsx"],
 ].map(([from, to]) => [path.join(repo, from!), path.join(here, to!)]));
 
+const DEMO_CARD = path.join(repo, "components/artifacts/demo-card.tsx");
+const DEMO_DOCK = path.join(repo, "components/dockable-page-widget.tsx");
+
 const WORKLET_FILE = "worklets/pcm-capture.js";
 const WORKLET_LITERAL = `"/${WORKLET_FILE}"`;
 
@@ -46,8 +49,11 @@ function phoneShell(): Plugin {
 		async resolveId(source, importer, options) {
 			if (!importer || !/^[@./]/.test(source)) return null;
 			const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
-			const shim = resolved && shimmed.get(resolved.id.split("?")[0]!);
-			return shim && shim !== importer.split("?")[0] ? shim : null;
+			const from = importer.split("?")[0];
+			const id = resolved?.id.split("?")[0];
+			if (from === DEMO_CARD && id === DEMO_DOCK) return path.join(here, "src/inline-demo-dock.tsx");
+			const shim = id && shimmed.get(id);
+			return shim && shim !== from ? shim : null;
 		},
 		transform: {
 			filter: { id: /components\/(?:artifacts\/demo-card|dictation)\.tsx$/ },

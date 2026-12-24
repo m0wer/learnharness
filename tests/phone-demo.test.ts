@@ -93,6 +93,8 @@ describe("phone demo frame in Chromium", { skip }, () => {
 	const open = async (html: string) => {
 		const page = await browser.newPage();
 		await page.goto(`${origin}${BASE}test/demo-harness.html#${encodeURIComponent(html)}`);
+		await page.waitForSelector('[data-testid="demo-preview"]:not([disabled])');
+		await page.click('[data-testid="demo-preview"]');
 		await page.waitForSelector('[data-testid="demo-iframe"]');
 		return page;
 	};
@@ -130,6 +132,16 @@ describe("phone demo frame in Chromium", { skip }, () => {
 		assert.equal(text.trim(), "ran");
 		assert.equal(await page.$eval("iframe", (el) => el.getAttribute("sandbox")), "allow-scripts");
 		assert.equal(await page.$eval("iframe", (el) => el.getAttribute("src")), `${BASE}demo-frame.html`);
+		await page.close();
+	});
+
+	it("opens the demo in the transcript instead of the side panel, and closes it", async () => {
+		const page = await open("<p>hi</p>");
+		assert.equal(await page.evaluate(() => !!document.querySelector('[data-page-main-body] iframe') && document.querySelector<HTMLElement>("[data-right-panel]")!.hidden), true);
+		await page.click('[data-testid="demo-close"]');
+		await page.waitForFunction(() => !document.querySelector("iframe"));
+		await page.click('[data-testid="demo-preview"]');
+		await page.waitForSelector('[data-testid="demo-iframe"]');
 		await page.close();
 	});
 
