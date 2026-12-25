@@ -121,6 +121,7 @@ import type { SessionInputViewReader, SessionViewTargets, NativeQuestionViewStat
 import type { DispatchJobStatus, Phase3, QuestionAnswerData, QuestionFormDraft, TurnUsage, SessionPricing } from "@/src/core";
 import { isSubagentSteer, newestLearnerTurnFrom, transcriptTeachingCut } from "./transcript-rows";
 import { renderTranscriptFlow, type TranscriptEntry, type TranscriptEntryKind, type TranscriptGroup } from "./transcript-flow";
+import { ModelFallbackNote } from "./model-fallback-note";
 import { TranscriptNote, TranscriptWorkingNote, transcriptLearnerSurfaceClass } from "./transcript-entry";
 import { TRANSCRIPT_QUIET_ACTION_INK, TranscriptEntryActions, transcriptActionAnchor } from "./transcript-entry-actions";
 import { transcriptEntryIdentity } from "./transcript-entry-identity";
@@ -1976,6 +1977,7 @@ export function Chat({
 		let sourceId: string | undefined;
 		let sourceStepKey: TranscriptEntry["key"] | undefined;
 		let thoughtFromThisTurn = false;
+		let fallbackNoted: string | undefined;
 		const flushThinking = (atTail = false) => {
 			const first = thoughts[0];
 			if (!first) return;
@@ -2035,6 +2037,12 @@ export function Chat({
 				if (sourceId && !sourceTextParts.has(sourceId)) add({ key: `anchor:${sourceStepKey}`, kind: "anchor", node: <span id={messageAnchorId(sourceId)} data-transcript-anchor="" /> });
 				if (segment) attachSide(segment);
 				if (teach === pi) add(teachingCut(part));
+				// A turn with many tool steps says it once.
+				const fallback = part.modelFallback;
+				if (fallback && fallback.to !== fallbackNoted) {
+					fallbackNoted = fallback.to;
+					add({ key: `fallback:${sourceStepKey}`, kind: "work", node: <ModelFallbackNote fallback={fallback} /> });
+				}
 				continue;
 			}
 			if (part.type === "reasoning") {

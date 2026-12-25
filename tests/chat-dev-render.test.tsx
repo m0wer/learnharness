@@ -1,4 +1,5 @@
 import { describe, it } from "node:test";
+import { markModelFallback } from "../src/core/model-fallback.ts";
 import assert from "node:assert/strict";
 import { renderToString } from "react-dom/server";
 import { parseHTML } from "linkedom";
@@ -80,6 +81,22 @@ describe("chat server render (React development build)", () => {
 		assert.match(html, /border-destructive\/50 bg-destructive\/10[^>]*><span>Something went wrong: /);
 		assert.ok(html.includes(ANTIGRAVITY_TOOL_REQUEST_UNANSWERED));
 		assert.match(html, /data-testid="retry-failed-turn"/);
+	});
+
+	it("says once per turn when the fallback model answered, and on job results", () => {
+		const fallback = { from: "claude-opus-5-6", to: "claude-opus-5-5" };
+		const reply = (id: string, text: string, marked: boolean): LhMessage => {
+			const message = assistant(id, [{ type: "text", text }]);
+			if (marked) markModelFallback(message, fallback);
+			return message;
+		};
+		const notes = (html: string) => html.match(/data-testid="model-fallback-note"/g)?.length ?? 0;
+		assert.equal(notes(renderChat([reply("a", "Plain", false)])), 0);
+		const html = renderChat([reply("a", "First", true), reply("b", "Second", true)]);
+		assert.equal(notes(html), 1);
+		assert.match(html.replaceAll("<!-- -->", ""), /claude-opus-5-6 gave no reply, answered by claude-opus-5-5/);
+		assert.ok(html.indexOf("model-fallback-note") < html.indexOf("First"));
+		assert.equal(notes(renderChat([buildSubagentSteer({ ...researchJob, fallback }, researchFinished)])), 1);
 	});
 
 	it("renders known job outcomes on the first paint, before the jobs feed can respond", () => {

@@ -38,6 +38,7 @@ import { modelSolutionForConclude, nativePoseBlocked, PRACTICE_CONCLUDE_TOOL, pr
 import { readPluginQuestionMessageAnnotation, readPluginQuestionCancellation, type PluginQuestionAnnotationRead } from "./plugin-questions.ts";
 import { pluginProblemForCall, type PluginProblemSnapshot } from "./plugin-problems.ts";
 import { activeCompactionOf, type CompactionDetails } from "./compaction.ts";
+import { modelFallbackOf, type ModelFallback } from "./model-fallback.ts";
 import { QUESTION_TOOLS } from "./pending.ts";
 import type { SubagentArtifactData, SubagentResultMeta } from "./contracts/jobs.ts";
 import type { PlanBlockData } from "./contracts/chat.ts";
@@ -56,6 +57,8 @@ export interface LhViewPart extends Record<string, unknown> {
 	/** Native location, retained across display grouping (client-only). */
 	sourceMessageId?: string;
 	sourceContentIndex?: number;
+	/** On a step-start whose reply came from the fallback model. */
+	modelFallback?: ModelFallback;
 	/** Must be selected before any generic tool renderer; never a raw trace. */
 	pluginQuestion?: Exclude<PluginQuestionAnnotationRead, { status: "absent" }>;
 	pluginProblem?: PluginProblemSnapshot;
@@ -313,7 +316,8 @@ export function projectView(messages: readonly LhMessage[], live?: LiveTurnState
 				}
 			}
 			const group = lastAssistant();
-			const step = sourced({ type: "step-start", sourceMessageId: m.id }, m, mi);
+			const modelFallback = modelFallbackOf(assistant);
+			const step = sourced({ type: "step-start", sourceMessageId: m.id, ...(modelFallback && { modelFallback }) }, m, mi);
 			if (group) {
 				// Same group: the step separator renders between the steps.
 				group.parts.push(step, ...parts);

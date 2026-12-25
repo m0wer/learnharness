@@ -15,6 +15,10 @@ const { writeSettings } = await import("../src/store/settings.ts");
 await import("../src/server/keys.ts");
 const { authorizeFixture } = await import("./helpers/custom-provider-auth.ts");
 const { piEngineForSpec } = await import("../src/agent/models.ts");
+const { createJobRunner } = await import("../src/agent/subagents/runner.ts");
+const { modelFallbackOf } = await import("../src/core/model-fallback.ts");
+const { projectView } = await import("../src/core/view.ts");
+const { stores } = await import("../src/server/stores.ts");
 const { runResearcherAgent } = await import("../src/agent/subagents/researcher.ts");
 
 type Delta = Record<string, unknown>;
@@ -113,4 +117,30 @@ test("ending empty after send_to_user delivered the reply is not a refusal", asy
 test("a research brief survives a refusal", async () => {
 	refusing.add("claude-sonnet-5-6");
 	assert.equal(await runResearcherAgent("Research question: q", { engine: engineFor("claude-sonnet-5-6") }), "from claude-sonnet-5-5");
+});
+
+test("the reply records which model it replaced, and only then", async () => {
+	const plain = await ask(engineFor("claude-sonnet-5-6"));
+	assert.equal(modelFallbackOf(plain.message), undefined);
+	assert.equal(projectView([{ ...plain.message, id: "plain" }])[0]!.parts[0]!.modelFallback, undefined);
+	refusing.add("claude-sonnet-5-6");
+	const { message, events } = await ask(engineFor("claude-sonnet-5-6"));
+	const expected = { from: "claude-sonnet-5-6", to: "claude-sonnet-5-5" };
+	assert.deepEqual(modelFallbackOf(message), expected);
+	assert.match(events[0]!, /lh-model-fallback/, "known from the first streamed event");
+	const saved = JSON.parse(JSON.stringify({ ...message, id: "saved" }));
+	assert.deepEqual(projectView([saved])[0]!.parts[0]!.modelFallback, expected);
+});
+
+test("a background job records the fallback on its delivered result", async () => {
+	for (const refused of [true, false]) {
+		refusing = new Set(refused ? ["claude-sonnet-5-6"] : []);
+		const chat = stores.chatStore.createChat("fallback job");
+		const job = stores.jobStore.createJob({ kind: "research", chatId: chat.id, toolCallId: "call-1", input: { question: "q" } });
+		const details: unknown[] = [];
+		const runner = createJobRunner({ ...stores, engineFor: () => engineFor("claude-sonnet-5-6"), deliver: async (steer) => { details.push(steer.details); } });
+		await runner.runJob(job.id);
+		assert.equal(details.length, 1);
+		assert.deepEqual((details[0] as { fallback?: unknown }).fallback, refused ? { from: "claude-sonnet-5-6", to: "claude-sonnet-5-5" } : undefined);
+	}
 });

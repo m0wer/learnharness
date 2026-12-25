@@ -1,4 +1,5 @@
 import type { PiEngine } from "../models.ts";
+import { modelFallbackOf } from "../../core/model-fallback.ts";
 import type { SearchProvider } from "../../core/search.ts";
 import {
 	accumulateJobUsage,
@@ -159,6 +160,17 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 		};
 	}
 
+	function recordFallback(jobId: string, engine: PiEngine): PiEngine {
+		return { ...engine, streamFn: (...args) => {
+			const stream = engine.streamFn(...args);
+			void stream.result().then((message) => {
+				const fallback = modelFallbackOf(message);
+				if (fallback) jobStore.updateJob(jobId, { fallback });
+			});
+			return stream;
+		} };
+	}
+
 	/** True while the job may still write terminal state (result, error,
 	 * steer). False once abortJob has flipped it to error ("Aborted by learner") —
 	 * the runner then unwinds silently; the abort path owns the record and
@@ -282,7 +294,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 			return;
 		}
 		try {
-			await run(jobId, engine, input, makeLoopContext(jobId, engine));
+			await run(jobId, recordFallback(jobId, engine), input, makeLoopContext(jobId, engine));
 		} finally {
 			unregisterJobAbort(jobId);
 			// The last usage write may have been mid-flight when the loop died;

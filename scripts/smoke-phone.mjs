@@ -157,6 +157,7 @@ const startModel = async () => {
 		res.on("close", () => { closed = true; });
 		const send = (delta, finish = null, extra = {}) => { if (!closed) res.write(`data: ${JSON.stringify({ id: "mock", choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`); };
 		const slow = !!plan.slow;
+		if (prompt.includes("REFUSEME") && body.model === "claude-m2") plan.words = [];
 		send({ role: "assistant", content: "" });
 		if (plan.pause) await delay(plan.pause);
 		if (plan.calls) {
@@ -475,6 +476,18 @@ try {
 		assert.equal(request.model, "claude-m2");
 		await shot("model-m2");
 		pass("8 models: both listed, no setup CTA, claude-m2 stored on the Tutor and sent to the model");
+	}
+
+	// Scenario 8b: an empty reply is answered by the fallback model, and the phone says so.
+	{
+		const configured = await api("PUT", "/api/settings/agent", { fileAccess: { restricted: true, folders: [] }, fallbackModel: "m" });
+		assert.equal(configured.status, 200, JSON.stringify(configured.json));
+		assert.equal(await page.$('[data-testid="model-fallback-note"]'), null, "no note before a fallback");
+		await send("REFUSEME please");
+		await waitText("claude-m2 gave no reply, answered by m", 30_000);
+		await waitFor("both models asked", async () => ["claude-m2", "m"].every((id) => modelServer.requests.some((request) => request.prompt === "REFUSEME please" && request.model === id)));
+		await shot("model-fallback");
+		pass("8b fallback: empty reply answered by the fallback model, note shown");
 	}
 
 	// Scenario 9: a graded check shows as a choice dock, the answer reaches the model.

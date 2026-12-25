@@ -75,6 +75,7 @@ export interface LhViewPart extends Record<string, unknown> {
     toolCallId?: string;
     sourceMessageId?: string;
     sourceContentIndex?: number;
+    modelFallback?: ModelFallback;
     pluginQuestion?: Exclude<PluginQuestionAnnotationRead, {
         status: "absent";
     }>;
@@ -88,7 +89,7 @@ export interface LhViewPart extends Record<string, unknown> {
 }
 ```
 
-**Related types:** [PluginProblemSnapshot](plugin-problems.md#pluginproblemsnapshot), [PluginQuestionAnnotationRead](plugin-questions.md#pluginquestionannotationread).
+**Related types:** [ModelFallback](model-fallback.md#modelfallback), [PluginProblemSnapshot](plugin-problems.md#pluginproblemsnapshot), [PluginQuestionAnnotationRead](plugin-questions.md#pluginquestionannotationread).
 
 **Member index** (including nested object members; inherited members are defined in the linked base types):
 
@@ -99,6 +100,7 @@ export interface LhViewPart extends Record<string, unknown> {
 - [toolCallId](#lhviewpart-toolcallid)
 - [sourceMessageId](#lhviewpart-sourcemessageid)
 - [sourceContentIndex](#lhviewpart-sourcecontentindex)
+- [modelFallback](#lhviewpart-modelfallback)
 - [pluginQuestion](#lhviewpart-pluginquestion)
 - [pluginProblem](#lhviewpart-pluginproblem)
 - [input](#lhviewpart-input)
@@ -150,6 +152,14 @@ sourceMessageId?: string;
 
 ```ts
 sourceContentIndex?: number;
+```
+
+### LhViewPart modelFallback
+
+On a step-start whose reply came from the fallback model.
+
+```ts
+modelFallback?: ModelFallback;
 ```
 
 ### LhViewPart pluginQuestion

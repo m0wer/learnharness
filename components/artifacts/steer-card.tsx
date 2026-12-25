@@ -9,6 +9,7 @@ import { PdfBriefCard, ResearchBriefCard } from "@/components/artifacts/job-card
 import { VisualOutputCard } from "@/components/artifacts/visual-card";
 import { PluginWorkerCard } from "@/components/artifacts/plugin-worker-card";
 import { WorkerResultDetails } from "@/components/artifacts/worker-result-presentation";
+import { ModelFallbackNote } from "@/components/model-fallback-note";
 import { TranscriptNote } from "@/components/transcript-entry";
 
 /** Space full failure briefs like the other returned artifact cards, not
@@ -38,14 +39,22 @@ export function describeSubagentSteer(message: LhViewMessage) {
  *   plugin — the separate later task outcome, with an optional registered
  *     tool renderer and a persisted readable fallback (the call keeps its ack).
  */
-export function SubagentSteerCard({ message, presentation = describeSubagentSteer(message), pageTarget, demoSourcePending, restoreDemo, onDemoOpen }: {
+export function SubagentSteerCard(props: SubagentSteerCardProps) {
+	const fallback = (props.message.metadata as { subagentResult?: SubagentResultMeta } | undefined)?.subagentResult?.fallback;
+	if (!fallback) return <SubagentSteerResult {...props} />;
+	return <div className="space-y-2"><ModelFallbackNote fallback={fallback} /><SubagentSteerResult {...props} /></div>;
+}
+
+interface SubagentSteerCardProps {
 	message: LhViewMessage;
 	presentation?: ReturnType<typeof describeSubagentSteer>;
 	pageTarget?: PluginSurfaceTarget;
 	demoSourcePending?: boolean;
 	restoreDemo?: boolean;
 	onDemoOpen?(id: string, running: boolean): void;
-}) {
+}
+
+function SubagentSteerResult({ message, presentation = describeSubagentSteer(message), pageTarget, demoSourcePending, restoreDemo, onDemoOpen }: SubagentSteerCardProps) {
 	const { data, failedBrief } = presentation;
 	// The abort steer (2026-09 dock semantics): its message-type part is
 	// data-subagent-aborted (the custom-message scheme — the part, not

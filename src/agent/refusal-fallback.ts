@@ -1,5 +1,6 @@
 import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEvent, type Context, type StreamFunction } from "@earendil-works/pi-ai";
 import { lazyStream } from "@earendil-works/pi-ai/api/lazy";
+import { markModelFallback, type ModelFallback } from "../core/model-fallback.ts";
 import { SEND_TO_USER_TOOL } from "../core/native-messages.ts";
 import { QUESTION_TOOLS } from "../core/pending.ts";
 
@@ -19,6 +20,13 @@ export function deliveredBySendToUser(messages: Context["messages"]): boolean {
 
 function startsReply(event: AssistantMessageEvent): boolean {
 	return event.type === "toolcall_start" || (event.type === "text_delta" && event.delta.trim().length > 0);
+}
+
+async function* markedEvents(source: ReturnType<StreamFunction>, fallback: ModelFallback): AsyncGenerator<AssistantMessageEvent> {
+	for await (const event of source) {
+		markModelFallback(event.type === "done" ? event.message : event.type === "error" ? event.error : event.partial, fallback);
+		yield event;
+	}
 }
 
 /**
@@ -43,7 +51,7 @@ export function withRefusalFallback(
 				if (done) break;
 				if (event.type === "done" && event.reason === "stop" && hasNoReply(event.message) && !options?.signal?.aborted) {
 					console.info(`[models] ${modelId} returned an empty reply, asking ${fallback}`);
-					return stream(fallback, model, context, options);
+					return markedEvents(stream(fallback, model, context, options), { from: modelId, to: fallback });
 				}
 				held.push(event);
 				if (startsReply(event) || event.type === "done" || event.type === "error") break;

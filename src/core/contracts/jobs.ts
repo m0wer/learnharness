@@ -6,6 +6,7 @@
  * master. Pure types + protocol docs + tiny pure helpers; type-only imports
  * of "ai" (safe everywhere: server, client, tests). See docs/archive/vision.md.
  */
+import type { ModelFallback } from "../model-fallback.ts";
 import type { CallUsage } from "./chat.ts";
 import type { PluginBackgroundResult } from "../plugin-workers.ts";
 import type { LhMessage, LhMarkerMessage } from "../native-messages.ts";
@@ -49,6 +50,8 @@ export interface JobRecord {
 	activity: string;
 	createdAt: string;
 	updatedAt: string;
+	/** Set when the fallback model answered at least one of the run's calls. */
+	fallback?: ModelFallback;
 	/** The sub-agent's result (steer-artifact payload). */
 	result?: unknown;
 	error?: string;
@@ -313,6 +316,7 @@ export interface SubagentResultMeta {
 	 * the teacher is told so its promise of a result doesn't hang
 	 * silently in the lesson. */
 	aborted?: true;
+	fallback?: ModelFallback;
 	/** Delivery/recovery failure, not a learner abort or fabricated task outcome. */
 	failure?: string;
 }
@@ -415,7 +419,7 @@ function steerText(kind: JobKind, result: JobResult): string {
  * idempotent.
  */
 export function buildSubagentSteer(
-	job: Pick<JobRecord, "id" | "kind" | "toolCallId">,
+	job: Pick<JobRecord, "id" | "kind" | "toolCallId" | "fallback">,
 	result: JobResult,
 ): SteerMessage {
 	return {
@@ -428,6 +432,7 @@ export function buildSubagentSteer(
 			jobId: job.id,
 			kind: job.kind,
 			toolCallId: job.toolCallId,
+			...(job.fallback && { fallback: job.fallback }),
 			result,
 		},
 		timestamp: Date.now(),
