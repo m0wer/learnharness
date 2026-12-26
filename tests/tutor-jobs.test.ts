@@ -42,9 +42,15 @@ function fakeStore() {
 	return { jobs, store, finish: (status: "done" | "error" = "done") => { for (const job of jobs) job.status = status; } };
 }
 
+type JobContext = Parameters<typeof jobTools>[0];
+const tutorBase = (context: JobContext): Record<string, AgentTool<any>> => ({
+	...practiceTools({ chatId: "chat_fake", chatStore: { getChat: () => null }, jobs: context }),
+	visual: jobTools(context).visual!,
+});
+
 function awaited(fixture = fakeStore()) {
 	const context = { chatId: "chat_fake", jobStore: fixture.store, spawn: () => undefined };
-	const base = practiceTools({ chatId: "chat_fake", chatStore: { getChat: () => null }, jobs: context });
+	const base = tutorBase(context);
 	return { ...fixture, base, tools: tutorAwaitedJobTools(base, context, fast) };
 }
 
@@ -60,14 +66,14 @@ afterEach(() => {
 });
 after(() => fs.rmSync(directory, { recursive: true, force: true }));
 
-for (const [name, args] of [["research", input], ["pdf", pdfInput]] as const) {
+for (const [name, args] of [["research", input], ["pdf", pdfInput], ["visual", { brief: "A right triangle with legs 3 and 4." }]] as const) {
 	test(`${name}: stays pending while the job runs and resolves once it finishes`, async () => {
 		const { tools, finish } = awaited();
 		const call = tools[name]!.execute!(`call-${name}`, args);
 		assert.equal(await pending(call), true);
 		finish();
 		const result = await call;
-		assert.match(textOf(result as never), /^Done\. The brief is delivered as the next message/);
+		assert.match(textOf(result as never), name === "visual" ? /^Done\. The next message says whether the figure was made/ : /^Done\. The brief is delivered as the next message/);
 	});
 
 	test(`${name}: a failed job also resolves the wait`, async () => {
@@ -93,7 +99,7 @@ for (const [name, args] of [["research", input], ["pdf", pdfInput]] as const) {
 	test(`${name}: the cap returns the dispatch text unchanged`, async () => {
 		const fixture = fakeStore();
 		const context = { chatId: "chat_fake", jobStore: fixture.store, spawn: () => undefined };
-		const base = practiceTools({ chatId: "chat_fake", chatStore: { getChat: () => null }, jobs: context });
+		const base = tutorBase(context);
 		const tools = tutorAwaitedJobTools(base, context, { pollMs: 5, capMs: 40 });
 		const result = await tools[name]!.execute!(`call-${name}`, args);
 		assert.match(textOf(result as never), /^Dispatched \(job job_1\)\./);
@@ -135,13 +141,13 @@ test("without a job context the registry is returned as is", () => {
 	assert.equal(tutorAwaitedJobTools(base, undefined), base);
 });
 
-test("only research and pdf change; practice and teacher job tools keep their descriptions and execute", () => {
+test("only research, pdf and visual change; practice and teacher job tools keep their descriptions and execute", () => {
 	const fixture = fakeStore();
 	const context = { chatId: "chat_fake", jobStore: fixture.store, spawn: () => undefined };
-	const base = practiceTools({ chatId: "chat_fake", chatStore: { getChat: () => null }, jobs: context });
+	const base = tutorBase(context);
 	const tools = tutorAwaitedJobTools(base, context, fast);
-	for (const name of Object.keys(base).filter((key) => key !== "research" && key !== "pdf")) assert.equal(tools[name], base[name]);
-	for (const name of ["research", "pdf"]) {
+	for (const name of Object.keys(base).filter((key) => !["research", "pdf", "visual"].includes(key))) assert.equal(tools[name], base[name]);
+	for (const name of ["research", "pdf", "visual"] as const) {
 		assert.notEqual(tools[name]!.description, base[name]!.description);
 		assert.match(tools[name]!.description, /WAITS until/);
 		assert.equal(tools[name]!.parameters, base[name]!.parameters);
@@ -166,6 +172,10 @@ test("createTutorAgent waits for jobs; createPracticeAgent keeps the fire-and-fo
 		assert.match(description(tutor, name), /WAITS until/);
 		assert.match(description(practice, name), /fire-and-forget/);
 	}
+	assert.match(description(tutor, "visual"), /WAITS until/);
+	assert.equal(practice.state.tools.some((tool) => tool.name === "visual"), false);
+	assert.match(tutor.state.systemPrompt, /## Figures/);
+	assert.doesNotMatch(practice.state.systemPrompt, /## Figures/);
 });
 
 test("the brief reaches the same live run: steer is handed to the agent before the tool result returns", async () => {

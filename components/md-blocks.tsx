@@ -37,6 +37,7 @@ import {
 } from "streamdown";
 import type { ExtraProps } from "streamdown";
 import { MERMAID_FONT_SIZE, renderMermaid } from "@/components/mermaid-render";
+import { SvgImage } from "@/components/artifacts/svg-image";
 import { MermaidError } from "@/components/mermaid-error";
 import { blurAfterPointerClick } from "@/components/focus-hygiene";
 import { chartSize, useChartFont, useSessionMermaid } from "@/components/session-overlay";
@@ -230,6 +231,40 @@ function MermaidInline({ chart, getSource }: { chart: string; getSource: () => s
 	);
 }
 
+/** A complete `svg` fence as a picture. SvgImage keeps it in an image document,
+ *  so its scripts and styles never reach the app; source that isn't a valid
+ *  picture stays readable as code. */
+function SvgInline({ svg, getSource, fallback }: { svg: string; getSource: () => string; fallback: ReactNode }) {
+	const displayOnly = useContext(MarkdownDisplayOnlyContext);
+	const overlay = useSessionMermaid();
+	const [broken, setBroken] = useState<string>();
+	if (broken === svg) return fallback;
+	return (
+		<div data-testid="md-svg" data-selection-markdown={displayOnly ? undefined : getSource()} className="group/md relative my-4">
+			<div className="mx-auto w-fit max-w-full overflow-hidden rounded-lg bg-white">
+				<SvgImage svg={svg} width={chartSize(svg).w} className="block h-auto max-w-full" onError={() => setBroken(svg)} />
+			</div>
+			{!displayOnly && <div className="absolute top-0 right-0 flex items-start gap-0.5">
+				<CopyCorner getText={getSource} label="Copy figure source" />
+				{overlay && <Hint label="Open full-screen" side="bottom">
+					<button
+						type="button"
+						aria-label="Expand figure"
+						data-testid="md-svg-expand"
+						className="flex size-6 items-center justify-center rounded-md text-muted-foreground/70 opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover/md:opacity-100"
+						onClick={(e) => {
+							blurAfterPointerClick(e);
+							overlay.openFigure(svg, false);
+						}}
+					>
+						<MaximizeIcon className="size-3.5" />
+					</button>
+				</Hint>}
+			</div>}
+		</div>
+	);
+}
+
 /** The Streamdown `code` override: inline code passes through with the
  *  house inline classes; block fences split — mermaid renders as the bare
  *  chart above, everything else delegates to streamdown's exported
@@ -263,7 +298,7 @@ export function MarkdownCode(props: ComponentProps<"code"> & ExtraProps & { pass
 	const startMatch = /startLine=(\d+)/.exec(meta);
 	const startLine = startMatch ? Number.parseInt(startMatch[1]!, 10) : undefined;
 	const lineNumbers = !/\bnoLineNumbers\b/.test(meta);
-	const fallback = (
+	const codeBlock = (
 		<div className="group/md relative" data-testid="md-code">
 			{!displayOnly && !passive && <CopyCorner className="absolute top-1.5 right-2 z-10" getText={() => source} label="Copy code" />}
 			<CodeBlock
@@ -276,6 +311,8 @@ export function MarkdownCode(props: ComponentProps<"code"> & ExtraProps & { pass
 			/>
 		</div>
 	);
+	const fallback = language === "svg" && !passive && !incomplete && /<svg[\s>][\s\S]*<\/svg>\s*$/i.test(source)
+		? <SvgInline svg={source} getSource={getFence} fallback={codeBlock} /> : codeBlock;
 	return displayOnly || passive ? fallback : <PluginCodeBlock language={language} source={source} meta={meta} incomplete={incomplete} fallback={fallback}
 		getMarkdown={getFence} corner={<CopyCorner getText={getFence} label="Copy source" />} />;
 }

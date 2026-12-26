@@ -67,6 +67,23 @@ describe("practice show_image tool", () => {
 		assert.ok(saved.has(details.snapshotId));
 	});
 
+	it("shows one whole PDF page, and asks for the page when it is missing", async () => {
+		const pdf = path.join(allowedDir, "paper.pdf");
+		await fs.copyFile(path.join(import.meta.dirname, "fixtures", "sample-3page.pdf"), pdf);
+		policy = { restricted: true, folders: [allowedDir] };
+		const saved = new Map<string, ImageSnapshot>();
+		const tool = createShowImageTool({ chatId: "tutor_1", chatStore: { saveImageSnapshot: (_chatId, id, snapshot) => { saved.set(id, snapshot); } } });
+		const result = await tool.execute!("call_pdf", { path: pdf, page: 2 });
+		const details = result.details as ShowImageDetails;
+		assert.match(JSON.stringify(result.content), /paper\.pdf page 2/);
+		assert.ok(saved.has(details.snapshotId));
+		assert.ok(details.height > 500, `rendered at ${details.width}x${details.height}`);
+		for (const input of [{ path: pdf }, { path: pdf, page: 99 }]) {
+			await assert.rejects(async () => tool.execute!("call_bad", input), /Set page|page 99 does not exist/);
+		}
+		assert.equal(saved.size, 1);
+	});
+
 	it("rejects images outside allowed folders under restricted policy and refuses auth.json", async () => {
 		const saved = new Map<string, ImageSnapshot>();
 		const tools = practiceTools({

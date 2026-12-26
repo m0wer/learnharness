@@ -31,6 +31,7 @@ import {
 import { tutorAwaitedJobTools } from "./tutor-jobs.ts";
 import { practiceTools, createPracticeGate, type PracticeGate, type PracticeToolContext } from "./tools/practice.ts";
 import { pluginProblemTools, isPluginProblemPoseAcknowledgment, type NativePluginProblemContribution } from "./plugin-problem-tools.ts";
+import { jobTools } from "./tools/jobs.ts";
 import { healToolRecord, withArgumentHeal } from "./tools/heal.ts";
 import { sendToUserApplies, sendToUserTool } from "./tools/send-to-user.ts";
 import { deliveredBySendToUser, hasNoReply } from "./refusal-fallback.ts";
@@ -534,7 +535,8 @@ export function createPracticeAgent(ctx: PracticeToolContext, opts: AgentBuildOp
 
 export function createTutorAgent(ctx: PracticeToolContext, opts: AgentBuildOptions = {}) {
 	const gate = createPracticeGate(ctx);
-	const tools = tutorAwaitedJobTools(practiceTools(ctx, gate), ctx.jobs);
+	const visual = ctx.jobs ? healToolRecord({ visual: jobTools(ctx.jobs).visual! }) : {};
+	const tools = tutorAwaitedJobTools({ ...practiceTools(ctx, gate), ...visual }, ctx.jobs);
 	const check = quizMechanics(opts.toolToggles) === "free" ? probeExplainTool : probeQuizTool;
 	const questions = healToolRecord({ [check.name]: check, ask_user_question: askUserQuestionTool });
 	let pending = false;

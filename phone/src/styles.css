@@ -123,3 +123,19 @@
 .lh-app-shell [data-testid="question-dock"] > form {
 	flex-shrink: 0;
 }
+
+@media (hover: none) {
+	.lh-app-shell :is([data-testid="md-mermaid-expand"], [data-testid="md-svg-expand"]) {
+		width: 2.75rem;
+		height: 2.75rem;
+		opacity: 1;
+	}
+
+	.lh-app-shell :is([data-testid="image-download"], [data-testid="image-open"], [data-testid="visual-download"], [data-testid="visual-open"]) {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 2.75rem;
+		height: 2.75rem;
+	}
+}

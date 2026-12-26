@@ -4,11 +4,18 @@ import type { JobToolContext } from "./tools/jobs.ts";
 // finishJob updates the status and queues the steer in the same tick, so once the
 // job leaves "running" the brief is injected at this run's next turn boundary.
 
-const AWAITED_TOOLS = ["research", "pdf"] as const;
+const AWAITED_TOOLS = ["research", "pdf", "visual"] as const;
 const DISPATCH_PREFIX = "Dispatched (job ";
-const DONE_TEXT =
+const BRIEF_DONE =
 	"Done. The brief is delivered as the next message; answer from it and cite it. " +
 	"If you do not see it, say in one short line that it is still arriving and stop.";
+const DONE_TEXT: Record<(typeof AWAITED_TOOLS)[number], string> = {
+	research: BRIEF_DONE,
+	pdf: BRIEF_DONE,
+	visual:
+		"Done. The next message says whether the figure was made; if it was, the learner already sees it. Point at what matters in it, and do not show it again. " +
+		"If you do not see that message, say in one short line that the figure is still arriving and stop.",
+};
 
 const DESCRIPTIONS: Record<(typeof AWAITED_TOOLS)[number], string> = {
 	research:
@@ -23,6 +30,14 @@ const DESCRIPTIONS: Record<(typeof AWAITED_TOOLS)[number], string> = {
 		"as the next message in this same turn. Do not answer before it: answer once, from the brief, citing its pages. " +
 		"For quick looks at plain text or image files, use the read tool directly instead. " +
 		"Local PDF paths follow File access settings; use ls to discover allowed folders.",
+	visual:
+		"Have a sub-agent make ONE precise figure: it draws an SVG, LOOKS at the render and corrects it before the learner sees it. " +
+		"Pass `pdf` ({ path, page }) to bring in a figure from a paper or book: it finds the figure the brief names on that page, crops it, and " +
+		"adds only the marks you ask for (say \"no marks\" to show it untouched). Pass `image` (an image file) to mark up that picture. " +
+		"Pass neither to draw from scratch: geometry, function plots, physical layouts, number lines. " +
+		"For flows, relations and simple charts write mermaid inline instead. " +
+		"The call WAITS until the figure is ready (it can take a minute or more) and the learner sees it as soon as it is; then continue from it in this same turn. " +
+		"Local image and PDF paths follow File access settings; use ls to discover allowed folders.",
 };
 
 export interface AwaitedJobOptions {
@@ -71,7 +86,7 @@ export function tutorAwaitedJobTools(
 					await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())), signal);
 				}
 				if (signal?.aborted) return result;
-				return { content: [{ type: "text", text: DONE_TEXT }], details: result.details };
+				return { content: [{ type: "text", text: DONE_TEXT[name] }], details: result.details };
 			},
 		};
 	}

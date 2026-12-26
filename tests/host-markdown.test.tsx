@@ -189,6 +189,25 @@ it("static Mermaid uses the shared Pele renderer, suppresses overlay/copy contro
 	} finally { await f.close(); }
 });
 
+it("a complete svg fence renders as an isolated picture with expand; unusable or passive source stays code", async () => {
+	const f = await fixture(); const opened: string[] = [];
+	const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100"><script>window.pwned = 1</script><rect width="50" height="50"/></svg>';
+	const tree = (text: string) => <SessionMermaidContext.Provider value={{ openMermaid() {}, openFigure: source => { opened.push(source); } }}><section id="host"><HostMarkdown text={text} /></section><section id="chat"><MessageResponse mode="static">{text}</MessageResponse></section></SessionMermaidContext.Provider>;
+	try {
+		await f.render(tree("```svg\n" + svg + "\n```"));
+		const chat = document.querySelector("#chat")!;
+		assert.ok(chat.querySelector<HTMLImageElement>("[data-testid='md-svg'] img")?.src.startsWith("data:image/svg+xml"));
+		assert.ok(!chat.querySelector("script, rect[width='50']"), "the source never enters the app document");
+		await act(async () => { chat.querySelector<HTMLButtonElement>("[data-testid='md-svg-expand']")!.click(); });
+		assert.equal(opened.length, 1); assert.ok(opened[0]!.includes("<rect"));
+		noControls(document.querySelector("#host")!);
+		await act(async () => { chat.querySelector("img")!.dispatchEvent(new window.Event("error")); });
+		assert.ok(!chat.querySelector("[data-testid='md-svg']")); assert.ok(chat.querySelector("[data-testid='md-code']"), "a broken picture falls back to its source");
+		await f.render(tree("```svg\n<path d='M0 0'/>\n```"));
+		assert.ok(!document.querySelector("[data-testid='md-svg']"));
+	} finally { await f.close(); }
+});
+
 it("synchronous diagram updates replace prior SVG output immediately without stale frames", async () => {
 	const f = await fixture();
 	try {

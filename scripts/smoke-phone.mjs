@@ -125,7 +125,14 @@ const startModel = async () => {
 		correctAnswer: "b",
 	});
 	const researchArguments = JSON.stringify({ question: "What is the answer, alpha or bravo?" });
-	const scripted = (messages, researcher) => {
+	const mockSvg = (label) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 200" width="320" height="200"><rect width="320" height="200" fill="white"/><path d="M40 160 H280 L40 40 Z" fill="none" stroke="black" stroke-width="3"/><text x="90" y="185" font-size="16">${label}</text></svg>`;
+	const visualSteps = [
+		{ calls: [{ name: "write_svg", arguments: JSON.stringify({ svg: mockSvg("Checked triangle") }) }] },
+		{ calls: [{ name: "render_svg", arguments: "{}" }] },
+	];
+	const figureReply = `FIGURESDONE look at both.\n\n\`\`\`svg\n${mockSvg("Quick sketch")}\n\`\`\`\n\n\`\`\`mermaid\nflowchart TD\n  A[Commit] --> B[Challenge]\n  B --> C[Response]\n\`\`\`\n`;
+	const scripted = (messages, researcher, visualMaker) => {
+		if (visualMaker) return visualSteps[messages.filter((message) => message.role === "assistant").length] ?? { words: ["A right triangle."], pause: 1 };
 		if (researcher) return { researcher: true, words: ["BRIEF: bravo is the answer [source: example]"], pause: 3000 };
 		const last = messages.at(-1);
 		const prompt = lastUserText(messages);
@@ -134,6 +141,9 @@ const startModel = async () => {
 			if (call === "probe") return { words: ["Quiz answer received."] };
 			if (call === "research") return { words: ["INTERMEDIATE: the brief is still arriving."] };
 		}
+		const figureTurn = messages.findLastIndex((message) => message.role === "user" && textOf(message).includes("FIGUREME"));
+		if (figureTurn >= 0 && messages.slice(figureTurn).some((message) => message.role === "tool") && !messages.slice(figureTurn).some((message) => message.role === "assistant" && textOf(message).includes("FIGURESDONE"))) return { words: [figureReply], pause: 1 };
+		if (last?.role === "user" && prompt.includes("FIGUREME")) return { calls: [{ name: "show_image", arguments: JSON.stringify({ path: /FIGUREME (\S+)/.exec(prompt)[1], page: 1, caption: "Page 1 of the paper" }) }, { name: "visual", arguments: JSON.stringify({ brief: "A right triangle." }) }] };
 		if (last?.role === "user" && prompt.includes("BRIEF: bravo")) return { words: ["FINALANSWER bravo, from the brief."] };
 		if (last?.role === "user" && prompt.includes("QUIZME")) return { calls: [{ name: "send_to_user", arguments: JSON.stringify({ message: "EXPLAINFIRST ripe fruit changes color." }) }, { name: "probe", arguments: quizArguments }] };
 		if (last?.role === "user" && prompt.includes("RESEARCHME")) return { calls: [{ name: "research", arguments: researchArguments }] };
@@ -148,7 +158,7 @@ const startModel = async () => {
 		const messages = body.messages ?? [];
 		const prompt = lastUserText(messages);
 		const system = textOf(messages[0]);
-		const plan = scripted(messages, system.startsWith("You are a research specialist"));
+		const plan = scripted(messages, system.startsWith("You are a research specialist"), system.startsWith("You are a visual maker"));
 		const last = messages.at(-1);
 		const toolResult = textOf([...messages].reverse().find((message) => message.role === "tool"));
 		requests.push({ prompt, system: system.slice(0, 80), model: body.model, researcher: !!plan.researcher, tools: (body.tools ?? []).map((tool) => tool.function?.name), roles: messages.map((message) => message.role), last: { role: last?.role, text: textOf(last) }, toolResult, at: Date.now() });
@@ -271,7 +281,7 @@ try {
 	const customProvider = { baseUrl, authMode: "keyless", credentialBindingId: bindingId, models: [{ id: "m", context: 128000, maxTokens: 4000 }, { id: "claude-m2", context: 128000, maxTokens: 4000 }] };
 	fs.writeFileSync(path.join(data, "settings.json"), JSON.stringify({ version: 1, models: { strong: slot, cheap: slot, vision: slot }, customProvider, graph: { enabled: false } }));
 
-	const nextEnv = { PATH: process.env.PATH, HOME: scratch, PORT: String(nextPort), HOSTNAME: "127.0.0.1", NODE_ENV: "production", LH_DATA_DIR: data, LH_AUTH_FILE: authFile, LH_IGNORE_ENV_KEYS: "1", NEXT_TELEMETRY_DISABLED: "1", LH_DESKTOP_SERVER: "1", LH_DESKTOP_API_SECRET: secret };
+	const nextEnv = { PATH: process.env.PATH, HOME: scratch, PORT: String(nextPort), HOSTNAME: "127.0.0.1", NODE_ENV: "production", LH_DATA_DIR: data, LH_AUTH_FILE: authFile, LH_IGNORE_ENV_KEYS: "1", NEXT_TELEMETRY_DISABLED: "1", LH_DESKTOP_SERVER: "1", LH_DESKTOP_API_SECRET: secret, CHROME_PATH: chrome };
 	const next = spawnOwned("next", process.execPath, [standalone], nextEnv);
 	await waitFor("desktop server", async () => (await fetch(`${nextOrigin}/api/remote`, { headers: desktopHeaders })).status === 200, 60_000);
 
@@ -658,6 +668,57 @@ try {
 		assert.equal((await chips()).length, 0, "a cancelled upload must not add a reference");
 		await clearComposer();
 		pass("11a attach: pdf and text uploaded byte for byte, both chips in the composer, references reach the model, oversized file explained, upload shows progress and cancels cleanly", `${refs[0]}`);
+	}
+
+	// Scenario 11c: a PDF page, a checked figure, a quick sketch and a diagram show in the chat and open fullscreen.
+	{
+		const paper = path.join(data, "phone-uploads", "figures", "paper.pdf");
+		fs.mkdirSync(path.dirname(paper), { recursive: true });
+		fs.copyFileSync("tests/fixtures/sample-3page.pdf", paper);
+		const figureShots = process.env.PHONE_FIGURE_SHOTS;
+		if (figureShots) fs.mkdirSync(figureShots, { recursive: true });
+		const saveShot = async (name) => {
+			await shot(name);
+			if (figureShots) await page.screenshot({ path: path.join(figureShots, `${name}.png`) });
+		};
+		const before = modelServer.requests.length;
+		await send(`FIGUREME ${paper}`);
+		await waitText("FIGURESDONE", 90_000);
+		await waitFor("figure turn finished", async () => (await tutorRecord()).turnInFlight === false, 30_000);
+		await page.waitForFunction(() => ![...document.querySelectorAll("button")].some((element) => element.getAttribute("aria-label") === "Stop"), { timeout: 30_000 });
+		const resumed = modelServer.requests.slice(before).find((request) => request.roles.at(-1) === "user" && request.toolResult.startsWith("Done. The next message says whether the figure was made"));
+		assert.ok(resumed, "the Tutor must wait for the figure and continue in the same turn");
+		const figures = [
+			["page", '[data-testid="image-card"]', '[data-testid="image-card"] button[aria-label="Open image fullscreen"]'],
+			["checked", '[data-testid="visual-card"]', '[data-testid="visual-open"]'],
+			["sketch", '[data-testid="md-svg"]', '[data-testid="md-svg-expand"]'],
+			["diagram", 'svg.pele', '[data-testid="md-mermaid-expand"]'],
+		];
+		for (const [name, selector, open] of figures) {
+			await page.waitForSelector(selector, { visible: true, timeout: 20_000 });
+			await page.mouse.move(195, 400);
+			await page.mouse.wheel({ deltaY: -120 });
+			await delay(300);
+			await page.$eval(selector, (element) => element.scrollIntoView({ block: "center" }));
+			await delay(600);
+			assert.ok(await page.$eval(selector, (element) => { const box = element.getBoundingClientRect(); return box.bottom > 60 && box.top < innerHeight - 160; }), `${name} did not stay in view`);
+			const seen = await page.$eval(selector, (element) => {
+				const box = element.getBoundingClientRect();
+				const image = element.querySelector("img");
+				return { left: box.left, right: box.right, width: innerWidth, loaded: !image || (image.complete && image.naturalWidth > 0) };
+			});
+			assert.ok(seen.loaded && seen.left >= -0.5 && seen.right <= seen.width + 0.5, `${name}: ${JSON.stringify(seen)}`);
+			await saveShot(`figure-${name}`);
+			const button = await page.waitForSelector(open, { visible: true });
+			assert.equal(await button.evaluate((element) => getComputedStyle(element).opacity), "1", `${name} expand button is invisible`);
+			await button.tap();
+			await page.waitForSelector('[data-testid="mermaid-overlay-close"]', { visible: true, timeout: 10_000 });
+			await delay(500);
+			await saveShot(`figure-${name}-full`);
+			await page.tap('[data-testid="mermaid-overlay-close"]');
+			await page.waitForSelector('[data-testid="mermaid-overlay-close"]', { hidden: true });
+		}
+		pass("11c figures: PDF page, checked figure, sketch and diagram fit the screen and open fullscreen");
 	}
 
 	// Scenario 11b: phone layout at two screen sizes.

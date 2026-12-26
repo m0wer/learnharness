@@ -1,7 +1,8 @@
 import { Type } from "typebox";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { serverExecute, type ImageFileResult } from "../tool-execute.ts";
-import { loadLearnerImage } from "./learner-image.ts";
+import { loadLearnerImage, type LearnerImage } from "./learner-image.ts";
+import { loadPdfFigureSource } from "./pdf-figure.ts";
 import type { ShowImageDetails } from "../../core/contracts.ts";
 import type { ChatStore } from "../../core/ports.ts";
 
@@ -17,9 +18,19 @@ import type { ChatStore } from "../../core/ports.ts";
  */
 
 const showImageInput = Type.Object({
-	path: Type.String({ minLength: 1, description: "Path to the learner's image file (relative or absolute)" }),
+	path: Type.String({ minLength: 1, description: "Path to the learner's image or PDF file (relative or absolute)" }),
+	page: Type.Optional(Type.Integer({ minimum: 1, description: "PDF only, and required for one: the 1-based page to show" })),
 	caption: Type.Optional(Type.String({ description: "One short line shown under the image" })),
 });
+
+async function loadPdfPage(path: string, page: number, signal?: AbortSignal): Promise<LearnerImage> {
+	const source = await loadPdfFigureSource(path, page, signal);
+	try {
+		return source.pageImage;
+	} finally {
+		await source.close();
+	}
+}
 
 export function createShowImageTool(ctx: { chatId: string; chatStore: Pick<ChatStore, "saveImageSnapshot">; canAnnotate?: boolean }): AgentTool<typeof showImageInput> {
 	const canAnnotate = ctx.canAnnotate ?? true;
@@ -27,15 +38,17 @@ export function createShowImageTool(ctx: { chatId: string; chatStore: Pick<ChatS
 		name: "show_image",
 		label: "show_image",
 		description:
-			"Show one of the learner's image files (jpg, png, gif, webp, bmp) in the lesson as-is, with an optional caption. " +
+			"Show one of the learner's image files (jpg, png, gif, webp, bmp), or one whole page of a PDF (set page), in the lesson as-is, with an optional caption. " +
 			"Instant. The result only confirms what was shown — the image is not sent back to you; use read to look at it. " +
 			(canAnnotate
 				? "To draw marks on the image, call visual with its path instead. Visual results display automatically: do not repeat a newly delivered result. "
 				: "") +
 			"Show a picture again only when resurfacing it meaningfully helps the current explanation. Local paths follow File access settings; use ls to discover allowed folders.",
 		parameters: showImageInput,
-		execute: serverExecute("show_image", showImageInput, async ({ path, caption }, { signal }): Promise<ImageFileResult> => {
-			const image = await loadLearnerImage(path, signal);
+		execute: serverExecute("show_image", showImageInput, async ({ path, page, caption }, { signal }): Promise<ImageFileResult> => {
+			const isPdf = /\.pdf$/i.test(path.trim());
+			if (isPdf && page === undefined) throw new Error("Set page to choose which page of the PDF to show.");
+			const image = isPdf ? await loadPdfPage(path, page!, signal) : await loadLearnerImage(path, signal);
 			ctx.chatStore.saveImageSnapshot(ctx.chatId, image.snapshotId, image);
 			const trimmed = caption?.trim();
 			const details: ShowImageDetails = {
@@ -46,7 +59,7 @@ export function createShowImageTool(ctx: { chatId: string; chatStore: Pick<ChatS
 				width: image.width,
 				height: image.height,
 			};
-			return { text: `Shown to the learner: ${image.path} (${image.width}×${image.height}).`, details };
+			return { text: `Shown to the learner: ${image.path}${isPdf ? ` page ${page}` : ""} (${image.width}×${image.height}).`, details };
 		}),
 	};
 }
