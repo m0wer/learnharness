@@ -37,7 +37,7 @@ import type { ModelRole } from "../../config.ts";
 import type { ChatSettings } from "./contracts/chat.ts";
 import { isSearchEngineId, type SearchEngineId } from "./search.ts";
 import { isDictationLanguage, isDictationEngineId, isGroqDictationModel, type DictationEngineId, type DictationLanguage, type GroqDictationModel } from "./dictation.ts";
-import { parseFileAccessSettings, type FileAccessSettings } from "./file-access.ts";
+import { isFileAccessFolder, parseFileAccessSettings, type FileAccessSettings } from "./file-access.ts";
 import { COLOR_OVERRIDE_KEYS, isThemeId, type AppearanceColorOverrides } from "./themes.ts";
 import type { KeyAction } from "./keyboard.ts";
 
@@ -410,6 +410,9 @@ export interface AgentSettings {
 	 *  the current policy is read per new tool call/job start. Existing
 	 *  sensitive-location/credential denials always win, not a whole-data ban. */
 	fileAccess?: FileAccessSettings;
+	/** Folder of topic folders the Tutor may add papers and books to.
+	 *  Absent = the library tools are off. */
+	libraryFolder?: string;
 }
 
 /** Markdown-rendering knobs — the bare-bones set (owner decision). */
@@ -810,6 +813,7 @@ function sanitizeAgent(raw: Record<string, unknown>): AgentSettings {
 		out.workerRequestConcurrency = raw.workerRequestConcurrency;
 	}
 	if (typeof raw.fallbackModel === "string" && raw.fallbackModel.trim()) out.fallbackModel = raw.fallbackModel;
+	if (typeof raw.libraryFolder === "string" && isFileAccessFolder(raw.libraryFolder)) out.libraryFolder = raw.libraryFolder;
 	if (raw.models !== null && typeof raw.models === "object" && !Array.isArray(raw.models)) {
 		const models: Partial<Record<BackgroundModelRole, RoleModelOverride>> = {};
 		for (const [role, override] of Object.entries(raw.models as Record<string, unknown>)) {

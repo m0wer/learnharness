@@ -31,6 +31,8 @@ function headlineArg(tool: string, input: unknown): string {
 		return p;
 	}
 	if (typeof inp.pattern === "string") return inp.pattern;
+	if (tool === "library_find" && typeof inp.query === "string") return inp.query;
+	if (tool === "library_add" && typeof inp.file_name === "string") return inp.file_name;
 	// list_propositions: the session id is the call's subject — the
 	// collapsed line reads "list_propositions chat_…". Shown as given
 	// (the id is exactly what list_sessions reported to the model).

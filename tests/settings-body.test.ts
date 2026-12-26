@@ -42,6 +42,12 @@ describe("parseAgentSettingsBody", () => {
 		for (const fallbackModel of ["", " ", 1, null, {}]) assert.equal(parseAgentSettingsBody({ fallbackModel }).ok, false);
 	});
 
+	it("accepts an absolute or home library folder and rejects anything else", () => {
+		assert.deepEqual(parseAgentSettingsBody({ libraryFolder: " ~/books " }), { ok: true, settings: { libraryFolder: "~/books" } });
+		assert.equal(parseAgentSettingsBody({ libraryFolder: "/srv/books" }).ok, true);
+		for (const libraryFolder of ["", "books", "../books", "~other", 1, null, {}]) assert.equal(parseAgentSettingsBody({ libraryFolder }).ok, false);
+	});
+
 	it("worker concurrency accepts positive safe integers only; absent resets to the default", () => {
 		for (const value of [1, 8, 100_000, Number.MAX_SAFE_INTEGER]) {
 			assert.deepEqual(parseAgentSettingsBody({ workerRequestConcurrency: value, tools: { research: false } }), {

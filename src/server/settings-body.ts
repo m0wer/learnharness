@@ -34,7 +34,7 @@ import { WRITABLE_TOOL_KEYS } from "../core/pending.ts";
 import { isSearchEngineId, SEARCH_ENGINES } from "../core/search.ts";
 import { isDictationLanguage, isDictationEngineId, isGroqDictationModel } from "../core/dictation.ts";
 import { normalizeBaseUrl, sanitizeDictationSettings } from "../core/settings.ts";
-import { parseFileAccessSettings } from "../core/file-access.ts";
+import { isFileAccessFolder, parseFileAccessSettings } from "../core/file-access.ts";
 
 /** Parsed-or-rejected — `ok: false` carries the 400's error message. */
 export type SettingsBodyResult<T> =
@@ -173,6 +173,13 @@ export function parseAgentSettingsBody(body: unknown): SettingsBodyResult<AgentS
 			return { ok: false, error: "fallbackModel must be a custom endpoint model id" };
 		}
 		settings.fallbackModel = raw.fallbackModel;
+	}
+	if (raw.libraryFolder !== undefined) {
+		const folder = typeof raw.libraryFolder === "string" ? raw.libraryFolder.trim() : "";
+		if (!isFileAccessFolder(folder) || (!folder.startsWith("~") && !path.isAbsolute(folder))) {
+			return { ok: false, error: "libraryFolder must be an absolute path (or start with ~/)" };
+		}
+		settings.libraryFolder = folder;
 	}
 	if (raw.models !== undefined) {
 		const models = asRecord(raw.models);

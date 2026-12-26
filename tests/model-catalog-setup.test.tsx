@@ -7,7 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { parseHTML } from "linkedom";
 import { SetupDialog } from "../components/setup-dialog.tsx";
 import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
-import { AgentSection } from "../components/settings/agent-section.tsx";
+import { AgentSection, composeLibraryFolder } from "../components/settings/agent-section.tsx";
 import { providerKeyLabel, classifyKeys } from "../components/settings/keys-section.tsx";
 import { checkAntigravityStatus, refreshRemoteModelCatalog, useModelCatalog } from "../components/model-catalog.ts";
 import { notifySettingsSaved } from "../components/settings-signal.ts";
@@ -302,6 +302,12 @@ test("the fallback row offers only custom endpoint models and keeps the other ag
 	assert.equal(element("fallback-model").textContent, "claude-opus-5-5▾");
 	await click("fallback-model-clear");
 	assert.deepEqual(agent, { workerRequestConcurrency: 3 });
+});
+
+test("the library folder is composed and cleared without touching other agent settings", () => {
+	const agent: AgentSettings = { workerRequestConcurrency: 3, fileAccess: { restricted: true, folders: ["~/books"] } };
+	assert.deepEqual(composeLibraryFolder(agent, " ~/books "), { ...agent, libraryFolder: "~/books" });
+	assert.deepEqual(composeLibraryFolder({ ...agent, libraryFolder: "~/books" }, ""), agent);
 });
 
 for (const chatId of [undefined, "fixture"] as const) test(`${chatId ? "session" : "new-session default"} menus end at the options and retain empty-catalog guidance`, async () => {

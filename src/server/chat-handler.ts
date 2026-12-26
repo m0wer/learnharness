@@ -31,7 +31,8 @@ import {
 import { runPiTurn } from "./pi/ui-stream.ts";
 import { NativeConfirmedInputs } from "./pi/native-confirmed-inputs.ts";
 import { setFileAccessPolicy } from "../agent/tools/file-access.ts";
-import { fileAccessPolicy } from "./file-access.ts";
+import { expandFolder, fileAccessPolicy } from "./file-access.ts";
+import { readSettings } from "../store/settings.ts";
 import { collectToolCallIds } from "./pi/call-ids.ts";
 import { providerEventNote } from "../agent/provider-events.ts";
 import { effectiveSettings, stores } from "./stores.ts";
@@ -371,6 +372,7 @@ export async function handleChatInput(
 	// write-ahead persist (nothing durable changes), and every downstream
 	// resolution (jobs/extraction gate per-need on their own tiers).
 	const effective = effectiveSettings();
+	const libraryFolder = readSettings()?.agent?.libraryFolder;
 	const conversation = resolveConversationSpec(record.settings, effective.models.strong);
 	if (!conversation) {
 		const envelope = modelsNotConfigured(["strong"]);
@@ -916,6 +918,7 @@ export async function handleChatInput(
 							searchAvailable,
 						},
 						...(graphToolsEnabled(effective) ? { graph: { chatStore: stores.chatStore, graphStore: stores.graphStore } } : {}),
+						...(libraryFolder ? { library: { folder: expandFolder(libraryFolder), search: searchProvider } } : {}),
 					},
 					agentOpts,
 				)

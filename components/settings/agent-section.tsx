@@ -212,6 +212,12 @@ export function composeFallbackModel(agent: AgentSettings | undefined, id: strin
 	return id ? { ...rest, fallbackModel: id } : rest;
 }
 
+/** Compose the Tutor's library folder. Empty turns the library off. Pure, exported for tests. */
+export function composeLibraryFolder(agent: AgentSettings | undefined, folder: string): AgentSettings {
+	const { libraryFolder: _previous, ...rest } = agent ?? {};
+	return folder.trim() ? { ...rest, libraryFolder: folder.trim() } : rest;
+}
+
 /** Compose: one slot's model/thinking override. Empty model = absent
  *  override (Default — falls to the factory pin); empty thinking = the
  *  tier keeps its resolved thinking budget. Per-field independence, same
@@ -935,6 +941,22 @@ export function AgentSection({
 						</div>
 					);
 				})()}
+				<SettingsRow
+					label="Tutor library"
+					hint="Folder of topic folders where the Tutor can add papers and books. It never changes or deletes files. Empty turns it off."
+					testid="library-folder-row"
+				>
+					<CommitInput
+						value={agent?.libraryFolder ?? ""}
+						placeholder="~/books"
+						ariaLabel="Tutor library folder"
+						testid="library-folder"
+						onCommit={(value) => {
+							if (value.trim() && !isFolderEntry(value.trim())) return false;
+							return onSectionChange(composeLibraryFolder(agent, value));
+						}}
+					/>
+				</SettingsRow>
 				{(() => {
 					const engine = agent?.search?.engine ?? null;
 					const anyKey = SEARCH_ENGINES.some(({ id }) => engineKeys[id] === true);
