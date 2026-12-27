@@ -32,6 +32,8 @@ import { runPiTurn } from "./pi/ui-stream.ts";
 import { NativeConfirmedInputs } from "./pi/native-confirmed-inputs.ts";
 import { setFileAccessPolicy } from "../agent/tools/file-access.ts";
 import { expandFolder, fileAccessPolicy } from "./file-access.ts";
+import { captureReferences, changeLearning, readLearningView } from "./learning.ts";
+import type { LearningChange } from "../core/learning.ts";
 import { readSettings } from "../store/settings.ts";
 import { collectToolCallIds } from "./pi/call-ids.ts";
 import { providerEventNote } from "../agent/provider-events.ts";
@@ -919,6 +921,7 @@ export async function handleChatInput(
 						},
 						...(graphToolsEnabled(effective) ? { graph: { chatStore: stores.chatStore, graphStore: stores.graphStore } } : {}),
 						...(libraryFolder ? { library: { folder: expandFolder(libraryFolder), search: searchProvider } } : {}),
+						...(record.kind === "tutor" ? { learning: { read: readLearningView, change: (change: LearningChange) => changeLearning(change, "tutor", stores.chatStore.getChat(chatId)?.messages.findLast((message) => message.role === "user")?.id) } } : {}),
 					},
 					agentOpts,
 				)
@@ -1045,6 +1048,10 @@ export async function handleChatInput(
 				});
 				const stamped = persistTurn(stores.chatStore, chatId, persistBaseCount, admittedMessages, isAborted, writeOptions);
 				stampedThisTurn = stamped;
+				if (record.kind === "tutor") {
+					try { captureReferences(stores.chatStore.getChat(chatId)?.messages ?? stamped); }
+					catch (err) { console.error(`[chat ${chatId}] references were not updated:`, err); }
+				}
 				noteSteersDurable(chatId, stores.chatStore.getChat(chatId)?.messages ?? stamped);
 				// usage log append (idempotent per turn id) — the stats bar
 				// refolds this on the client after the turn settles. The

@@ -30,6 +30,8 @@ Set **Settings → Agent → Tutor library** to a folder of topic folders, such 
 
 The tutor uses the transcript and, when enabled, saved-session search to revisit earlier reasoning. Compaction keeps a summary of open questions, proposed connections and revisions. The original conversation stays on disk. Saved-session search can also surface Tutor messages in other sessions, and retrieved text can go to your selected model provider. Tutor conversations are excluded from knowledge graph extraction so hypotheses can stay tentative.
 
+**Learning** in the Tutor's header, on the computer and the phone, opens two saved lists. **Queue** holds topics to learn, knowledge gaps and questions for other people, in your order. The Tutor adds what you ask for, what it promises to come back to and clear gaps. You reorder, park, finish or edit entries yourself or by telling it. **References** collects the links, local files and library filings that either of you shared, with the way back to the exchange. **Copy citation** copies only the title and public link. Listed does not mean read: mark what you used. Neither list depends on the chat history or its summaries.
+
 The [phone setup](docs/getting-started.md#continue-with-tutor-on-your-phone) lets a paired phone reach the Tutor in the desktop app through an end-to-end encrypted relay. The installable web app opens directly in Tutor.
 
 ## How it works

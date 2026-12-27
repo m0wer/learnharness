@@ -62,6 +62,7 @@ export interface ServerEvents {
     "side-chats-changed": {
         chatId: string;
     };
+    "learning-changed": Record<string, never>;
     "plugins-changed": {
         communityEnabled?: boolean;
     };
@@ -92,6 +93,7 @@ export interface ServerEvents {
 - ["compaction-changed".running](#serverevents-compaction-changedrunning)
 - ["side-chats-changed"](#serverevents-side-chats-changed)
 - ["side-chats-changed".chatId](#serverevents-side-chats-changedchatid)
+- ["learning-changed"](#serverevents-learning-changed)
 - ["plugins-changed"](#serverevents-plugins-changed)
 - ["plugins-changed".communityEnabled](#serverevents-plugins-changedcommunityenabled)
 - ["plugin-message"](#serverevents-plugin-message)
@@ -240,6 +242,14 @@ GET /api/chats/:id/side-chats. Closing never deletes it.
 
 ```ts
 chatId: string;
+```
+
+### ServerEvents "learning-changed"
+
+The learning queue or references changed.
+
+```ts
+"learning-changed": Record<string, never>;
 ```
 
 ### ServerEvents "plugins-changed"

@@ -96,6 +96,7 @@ import { SessionFind } from "@/components/session-find";
 import { jumpToSessionTarget, resolveOverviewTarget, SessionMessageNavigation } from "@/components/session-navigation";
 import type { OverviewDestination } from "./session-overview-model";
 import { SessionStructureTab, useSessionStructurePanel, type StructureOptions } from "./session-structure-panel";
+import { LearningButton, LearningDrawer } from "@/components/learning-drawer";
 import { SelectionToolbar } from "@/components/selection-toolbar";
 import { selectionActionsFor } from "@/components/selection-action-registry";
 import { createCiteAction, type CitationEditTarget } from "@/components/citation-actions";
@@ -2279,6 +2280,7 @@ export function Chat({
 							</button>
 						</Hint>
 					)}
+					{kind === "tutor" && <LearningButton />}
 					{kind !== "practice" && (
 						<Hint label="Open session structure" side="bottom">
 							<button ref={structureButtonRef} type="button" data-testid="session-structure-chip" aria-label="Session structure" aria-expanded={structurePanel.shown}
@@ -2311,6 +2313,7 @@ export function Chat({
 
 				<SessionFind scopeRef={sessionFindScopeRef} scrollContextRef={scrollContextRef} />
 				<div ref={sessionFindScopeRef} data-page-main-body="" className="lh-chat-session-layout relative flex min-h-0 flex-1">
+				{kind === "tutor" && <LearningDrawer scrollContextRef={scrollContextRef} />}
 				<Conversation className="h-full min-w-0 flex-1" initial="instant" contextRef={scrollContextRef}>
 					<SessionMessageNavigation />
 					<TranscriptElementReporter onElement={setTranscriptElement} />

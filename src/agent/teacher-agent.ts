@@ -29,6 +29,7 @@ import {
 	type TeacherToolContext,
 } from "./tools.ts";
 import { tutorAwaitedJobTools } from "./tutor-jobs.ts";
+import { learningTools } from "./tools/learning.ts";
 import { libraryTools } from "./tools/library.ts";
 import { practiceTools, createPracticeGate, type PracticeGate, type PracticeToolContext } from "./tools/practice.ts";
 import { pluginProblemTools, isPluginProblemPoseAcknowledgment, type NativePluginProblemContribution } from "./plugin-problem-tools.ts";
@@ -537,8 +538,9 @@ export function createPracticeAgent(ctx: PracticeToolContext, opts: AgentBuildOp
 export function createTutorAgent(ctx: PracticeToolContext, opts: AgentBuildOptions = {}) {
 	const gate = createPracticeGate(ctx);
 	const visual = ctx.jobs ? healToolRecord({ visual: jobTools(ctx.jobs).visual! }) : {};
+	const learning = ctx.learning ? healToolRecord(learningTools(ctx.learning)) : {};
 	const library = ctx.library ? healToolRecord(libraryTools(ctx.library)) : {};
-	const tools = tutorAwaitedJobTools({ ...practiceTools(ctx, gate), ...visual, ...library }, ctx.jobs);
+	const tools = tutorAwaitedJobTools({ ...practiceTools(ctx, gate), ...visual, ...library, ...learning }, ctx.jobs);
 	const check = quizMechanics(opts.toolToggles) === "free" ? probeExplainTool : probeQuizTool;
 	const questions = healToolRecord({ [check.name]: check, ask_user_question: askUserQuestionTool });
 	let pending = false;

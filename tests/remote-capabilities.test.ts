@@ -84,6 +84,8 @@ const ALLOWED: Allowed[] = [
 	{ name: "side chat stop", req: { method: "POST", path: `/api/chats/${T}/side-chats/side_1/stop` }, url: `/api/chats/${T}/side-chats/side_1/stop` },
 	{ name: "activity", req: { method: "GET", path: "/api/activity" }, url: "/api/activity" },
 	{ name: "abort turn", req: { method: "POST", path: "/api/activity/abort", body: body({ kind: "turn", id: T }) }, url: "/api/activity/abort", sent: { kind: "turn", id: T } },
+	{ name: "learning lists", req: { method: "GET", path: "/api/learning" }, url: "/api/learning" },
+	{ name: "learning change", req: { method: "POST", path: "/api/learning", body: body({ op: "add_item", kind: "topic", title: " A " }) }, url: "/api/learning", sent: { op: "add_item", kind: "topic", title: "A" } },
 	{ name: "events", req: { method: "GET", path: "/api/events" }, url: "/api/events" },
 ];
 
@@ -183,6 +185,10 @@ describe("refusals", () => {
 		["key detail", { method: "GET", path: "/api/keys/OPENAI_API_KEY" }],
 		["keys query", { method: "GET", path: "/api/keys?x=1" }],
 		["key write", { method: "POST", path: "/api/keys", body: body({}) }],
+		["learning unknown change", { method: "POST", path: "/api/learning", body: body({ op: "replace_all", items: [] }) }],
+		["learning extra field", { method: "POST", path: "/api/learning", body: body({ op: "add_item", kind: "topic", title: "A", id: "x" }) }],
+		["learning subpath", { method: "GET", path: "/api/learning/x" }],
+		["learning delete", { method: "DELETE", path: "/api/learning" }],
 		["graph", { method: "GET", path: "/api/graph" }],
 		["graph import", { method: "POST", path: "/api/graph/import", body: body({}) }],
 		["plugin call", { method: "POST", path: "/api/plugins/x/call", body: body({}) }],
@@ -420,6 +426,7 @@ describe("event filter", () => {
 		frame("jobs-changed", { chatId: T }),
 		frame("jobs-changed", { chatId: OTHER }),
 		frame("jobs-changed", {}),
+		frame("learning-changed", { title: "leak" }),
 		frame("chats-changed", {}),
 		frame("activity-changed", {}),
 		frame("plugins-changed", { communityEnabled: true }),
@@ -439,6 +446,7 @@ describe("event filter", () => {
 		frame("side-chats-changed", { chatId: T }),
 		frame("jobs-changed", { chatId: T }),
 		frame("jobs-changed", {}),
+		frame("learning-changed", {}),
 	].join("");
 
 	const streamOf = (chunks: Uint8Array[]) => new ReadableStream<Uint8Array>({ start(c) { for (const chunk of chunks) c.enqueue(chunk); c.close(); } });

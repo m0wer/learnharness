@@ -139,6 +139,7 @@ const startModel = async () => {
 		if (last?.role === "tool") {
 			const call = [...messages].reverse().find((message) => message.role === "assistant" && message.tool_calls?.length)?.tool_calls.at(-1).function.name;
 			if (call === "probe") return { words: ["Quiz answer received."] };
+			if (call === "queue_change") return { words: ["QUEUED. Read [the MuSig2 paper](https://eprint.iacr.org/2020/1261) first."] };
 			if (call === "research") return { words: ["INTERMEDIATE: the brief is still arriving."] };
 		}
 		const figureTurn = messages.findLastIndex((message) => message.role === "user" && textOf(message).includes("FIGUREME"));
@@ -146,6 +147,7 @@ const startModel = async () => {
 		if (last?.role === "user" && prompt.includes("FIGUREME")) return { calls: [{ name: "show_image", arguments: JSON.stringify({ path: /FIGUREME (\S+)/.exec(prompt)[1], page: 1, caption: "Page 1 of the paper" }) }, { name: "visual", arguments: JSON.stringify({ brief: "A right triangle." }) }] };
 		if (last?.role === "user" && prompt.includes("BRIEF: bravo")) return { words: ["FINALANSWER bravo, from the brief."] };
 		if (last?.role === "user" && prompt.includes("QUIZME")) return { calls: [{ name: "send_to_user", arguments: JSON.stringify({ message: "EXPLAINFIRST ripe fruit changes color." }) }, { name: "probe", arguments: quizArguments }] };
+		if (last?.role === "user" && prompt.includes("QUEUEME")) return { calls: [{ name: "queue_change", arguments: JSON.stringify({ action: "add", kind: "topic", title: "Key cancellation attacks", reason: "Explains the MuSig2 coefficients" }) }] };
 		if (last?.role === "user" && prompt.includes("RESEARCHME")) return { calls: [{ name: "research", arguments: researchArguments }] };
 		const slow = prompt.includes("SLOWREPLY");
 		return { slow, words: slow ? ["Slow ", "reply ", "begins "] : ["Alpha ", "bravo ", "charlie ", "delta ", "echo."] };
@@ -721,6 +723,73 @@ try {
 		pass("11c figures: PDF page, checked figure, sketch and diagram fit the screen and open fullscreen");
 	}
 
+	// Scenario 11d: the Tutor saves to the queue, a shared link is collected, and phone and computer edit the same lists.
+	{
+		const figureShots = process.env.PHONE_FIGURE_SHOTS;
+		const saveShot = async (target, name) => { if (figureShots) await target.screenshot({ path: path.join(figureShots, `${name}.png`) }); };
+		await api("POST", "/api/learning", { op: "add_item", kind: "topic", title: "Cofactor clearing on BLS12-381", reason: "We were here" });
+		await api("POST", "/api/learning", { op: "add_item", kind: "gap", title: "Which group sits on which curve" });
+		await send("QUEUEME please");
+		await waitText("QUEUED.", 60_000);
+		await waitFor("queue turn finished", async () => (await tutorRecord()).turnInFlight === false, 30_000);
+		const titles = async () => (await api("GET", "/api/learning")).json.items.filter((item) => item.kind === "topic" && item.status === "open").map((item) => item.title);
+		assert.deepEqual(await titles(), ["Cofactor clearing on BLS12-381", "Key cancellation attacks"]);
+		await page.tap("header button::-p-text(Learning)");
+		await page.waitForSelector('[data-testid="learning-panel"]', { visible: true });
+		await waitText("Which group sits on which curve");
+		await saveShot(page, "learning-queue");
+		const fits = await page.$eval('[data-testid="learning-panel"]', (panel) => {
+			const box = panel.getBoundingClientRect();
+			const top = document.elementFromPoint(innerWidth / 2, innerHeight - 40);
+			return { left: box.left, right: box.right, width: innerWidth, bottom: box.bottom, height: innerHeight, covers: panel.contains(top), small: [...panel.querySelectorAll("button,select,input")].filter((element) => element.getBoundingClientRect().height < 39.5).map((element) => element.outerHTML.slice(0, 80)) };
+		});
+		assert.ok(fits.left >= -0.5 && fits.right <= fits.width + 0.5 && Math.abs(fits.bottom - fits.height) < 1 && fits.covers, JSON.stringify(fits));
+		assert.deepEqual(fits.small, []);
+		await page.tap('[aria-label="Move up: Key cancellation attacks"]');
+		await waitFor("reorder saved", async () => (await titles())[0] === "Key cancellation attacks");
+		await page.tap('[aria-label="Done: Cofactor clearing on BLS12-381"]');
+		await waitFor("finish saved", async () => (await titles()).length === 1);
+		await api("POST", "/api/learning", { op: "add_item", kind: "topic", title: "Added on the computer" });
+		await waitText("Added on the computer", 15_000);
+		await page.tap('[data-testid="learning-panel"] button::-p-text(References)');
+		await waitText("the MuSig2 paper");
+		await page.tap('[data-testid="learning-panel"] li button::-p-text(the MuSig2 paper)');
+		await page.waitForSelector('a[href="https://eprint.iacr.org/2020/1261"][target="_blank"]', { visible: true });
+		await saveShot(page, "learning-references");
+		await page.tap('[data-testid="learning-panel"] button::-p-text(Show in chat)');
+		await page.waitForSelector('[data-testid="learning-panel"]', { hidden: true, timeout: 5000 });
+		await waitFor("the exchange in view", () => page.evaluate(() => [...document.querySelectorAll('.lh-source-passage')].some((element) => { const box = element.getBoundingClientRect(); return element.textContent.includes("QUEUED.") && box.top >= 0 && box.top < innerHeight; })));
+
+		const desktop = await browser.newPage();
+		await desktop.setViewport({ width: 1280, height: 800 });
+		await desktop.setExtraHTTPHeaders({ "x-learnharness-desktop": secret });
+		// The standalone server has no static files until packaging copies them in.
+		await desktop.setRequestInterception(true);
+		desktop.on("request", (request) => {
+			const { pathname } = new URL(request.url());
+			const file = path.join(root, ".next", decodeURIComponent(pathname.replace(/^\/_next\//, "")));
+			if (!pathname.startsWith("/_next/static/") || !fs.existsSync(file)) return void request.continue();
+			const type = { ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2" }[path.extname(file)] ?? "application/octet-stream";
+			void request.respond({ status: 200, contentType: type, body: fs.readFileSync(file) });
+		});
+		await desktop.goto(`${nextOrigin}/chat/${tutorChatId ?? (await api("GET", "/api/chats")).json.chats.find((chat) => chat.kind === "tutor").id}`, { waitUntil: "domcontentloaded" });
+		await desktop.waitForSelector('[data-testid="learning-chip"]', { visible: true });
+		await delay(1500);
+		await desktop.click('[data-testid="learning-chip"]');
+		await desktop.waitForFunction(() => document.querySelector('[data-testid="learning-panel"]')?.innerText.includes("Added on the computer"), { timeout: 15_000 }).catch(async (error) => {
+			await desktop.screenshot({ path: path.join(shots, "desktop-learning-failure.png") });
+			await desktop.close();
+			await page.bringToFront();
+			throw error;
+		});
+		await saveShot(desktop, "learning-desktop");
+		await desktop.keyboard.press("Escape");
+		await desktop.waitForSelector('[data-testid="learning-panel"]', { hidden: true, timeout: 5000 });
+		await desktop.close();
+		await page.bringToFront();
+		pass("11d learning: Tutor saves, phone reorders and finishes, references open, computer shows the same lists");
+	}
+
 	// Scenario 11b: phone layout at two screen sizes.
 	{
 		const phoneLayout = () => page.evaluate(() => {
@@ -777,7 +846,6 @@ try {
 
 			if (width === 390) {
 				const before = modelServer.requests.length;
-				const echoes = await echoCount();
 				await page.click('[data-testid="composer"] [contenteditable=true]');
 				assert.equal(await page.$eval('[data-testid="phone-send"]', (button) => button.disabled), true, "send must start disabled on an empty composer");
 				await page.keyboard.type("Layout send check");
@@ -785,7 +853,7 @@ try {
 				assert.equal(await page.$eval('[data-testid="phone-send"]', (button) => button.getAttribute("aria-label")), "Send");
 				await page.click('[data-testid="phone-send"]');
 				await waitFor("model request from the send proxy", async () => modelServer.requests.slice(before).some((request) => request.prompt === "Layout send check"));
-				await waitFor("send proxy reply", async () => (await echoCount()) > echoes, 30_000);
+				await waitFor("send proxy reply", async () => (await bodyText()).split("Layout send check").at(-1).includes("echo."), 30_000);
 				assert.equal(await page.$eval('[data-testid="composer"] [contenteditable=true]', (element) => element.innerText.trim()), "", "composer must be empty after sending");
 			}
 

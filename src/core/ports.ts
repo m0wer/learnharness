@@ -9,6 +9,7 @@
  * adapters may import core; core NEVER imports an adapter.
  */
 
+import type { LearningRecord } from "./learning.ts";
 import type { LhMessage } from "./native-messages.ts";
 import type { AntigravityResumeReference, StoredChatRecord, StoredPluginAgentRecord } from "./antigravity-resume.ts";
 import type { PluginTaskRecord } from "./plugin-workers.ts";
@@ -226,6 +227,12 @@ export interface JobStore {
  * the callers. (The legacy default-settings.json fold died with the chat
  * section — per-session models, owner 2026-09-28.)
  */
+export interface LearningStore {
+	/** Empty when no file exists yet. Throws on an unreadable or newer file. */
+	readLearning(): LearningRecord;
+	writeLearning(record: LearningRecord): void;
+}
+
 export interface SettingsStore {
 	/** The sanitized record, or null when none exists yet (first boot). */
 	readSettings(): UserSettings | null;

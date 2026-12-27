@@ -173,6 +173,7 @@ Extraction is the construction writer, not the only mutation: source/session/nod
 | Data | Files |
 | --- | --- |
 | Conversations, plans, usage, image snapshots, side questions | `chats/*.json` |
+| Tutor learning queue and references | `learning.json` |
 | Worker computation and delivery obligations | `jobs/*.json` |
 | Propositions, chains, checkpoints, coverage | `graph/{nodes,chains,sessions,coverage}.jsonl` |
 | Sources, organization, positions, render preferences | JSON maps under `graph/` |
@@ -186,6 +187,8 @@ Extraction is the construction writer, not the only mutation: source/session/nod
 Adapters use synchronous filesystem operations. JSONL reads skip corrupt/invalid lines; graph derivation merges repeated assertions. Some replacements use temp-file rename, but ordinary whole-file writes are not database transactions. Same-event-loop serialization is not cross-process locking or crash atomicity. Use **one server owner per data/auth profile**.
 
 Chats and graph-family files have separate version guards; absent stamps read as v1, and newer versions are refused. Chat reads also refuse non-object JSON and malformed side-thread or side-message collections without rewriting the file. The sidebar skips refused chats and summaries with a non-string update timestamp without hiding healthy sessions. Positions are rebuildable and unstamped. Settings have their own version/sanitization policy. Format counters are not app versions. Golden fixtures exercise compatibility. Graph-store initialization removes retired ledgers, so importing stores is not a universally read-only inspection method.
+
+[`learning.ts`](../src/core/learning.ts) owns the Tutor's queue and references. Entries carry a revision and an edit against an older one is refused with 409. References are derived from the Tutor transcript after each reply. The fold is idempotent, and removed references keep their keys so an old message cannot restore them. Reading the list for the first time collects references from the existing conversation; an install without a Tutor chat gets no file. A newer or damaged `learning.json` is reported and never overwritten.
 
 `/api/chats/:id/stream` is a turn/view stream. `/api/events` is a separate window-level notification stream: an ephemeral, process-local signal to fetch canonical data. [`SERVER_EVENT_TYPES`](../src/core/events.ts) is the event vocabulary. Consumers debounce and refetch on reconnect; notifications have no durable replay. A live turn's terminal controls settlement adoption so a notification fetch does not overwrite partial state. Settlement signals the end of work, not proof of a successful disk write.
 

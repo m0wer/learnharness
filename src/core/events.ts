@@ -36,6 +36,8 @@ export interface ServerEvents {
 	/** A side conversation changed. Notify-then-fetch: open views refetch
 	 *  GET /api/chats/:id/side-chats. Closing never deletes it. */
 	"side-chats-changed": { chatId: string };
+	/** The learning queue or references changed. */
+	"learning-changed": Record<string, never>;
 	/** Plugin availability/lifecycle changed; refetch installed packages.
 	 * Explicit false fences community execution before any refetch. */
 	"plugins-changed": { communityEnabled?: boolean };
@@ -59,6 +61,7 @@ export const SERVER_EVENT_TYPES = [
 	"record-changed",
 	"compaction-changed",
 	"side-chats-changed",
+	"learning-changed",
 	"plugins-changed",
 	"plugin-message",
 ] as const satisfies readonly ServerEventType[];

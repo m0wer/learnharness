@@ -1,5 +1,6 @@
 import { DICTATION_ENGINES, isDictationEngineId } from "../../core/dictation.ts";
 import { ChatInputError, parseChatInput, parseDismissInput, parseUserSteerInput } from "../../core/input-events.ts";
+import { LearningError, parseLearningChange } from "../../core/learning.ts";
 import { parseSideAskInput, parseSideOpenInput, SideChatInputError } from "../../core/side-chat.ts";
 import { BUILTIN_THEMES } from "../../core/themes.ts";
 import { decodeB64u, MAX_REQUEST_BODY_BYTES, utf8Decode, type ReqMessage } from "../../remote/protocol.ts";
@@ -37,7 +38,7 @@ const ATTACHMENT_KEYS = ["images", "attachments", "files", "filePaths", "path", 
 const CHAT_INPUT_TYPES = new Set(["text", "thinking", "answer", "continue", "retry", "retry-question", "next", "plugin-question-answer", "plugin-problem-submission"]);
 const DISMISS_INPUT_TYPES = new Set(["dismiss", "dismiss-problem", "dismiss-plugin-question"]);
 const DENIED_ROOTS = new Set([
-	"activity", "antigravity", "chat", "chats", "claude-code", "custom-provider", "events", "graph", "jobs", "keys", "models",
+	"activity", "antigravity", "chat", "chats", "claude-code", "custom-provider", "events", "graph", "jobs", "keys", "learning", "models",
 	"phone", "plugin-catalog", "plugins", "remote", "search", "settings", "stt", "subscriptions", "themes",
 ]);
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -149,7 +150,7 @@ function validated<T>(parse: () => T): T {
 	try {
 		return parse();
 	} catch (error) {
-		if (error instanceof ChatInputError || error instanceof SideChatInputError) throw badRequest(error.message);
+		if (error instanceof ChatInputError || error instanceof SideChatInputError || error instanceof LearningError) throw badRequest(error.message);
 		throw error;
 	}
 }
@@ -487,6 +488,10 @@ async function plan(ctx: Ctx, request: TextRequest, uploads?: UploadOptions): Pr
 	}
 	const tutor = await tutorId(ctx);
 	if (tutor === null) throw refuse();
+	if (root === "learning" && segments.length === 2 && !query) {
+		if (method === "GET") return proxy("GET", "/api/learning");
+		if (method === "POST") return proxy("POST", "/api/learning", RAW, { body: validated(() => parseLearningChange(jsonBody(bodyText(request)))) });
+	}
 	if (root === "jobs" && segments.length === 2 && method === "GET" && query === `chatId=${tutor}`) return proxy("GET", `/api/jobs?${query}`);
 	if (root === "events" && segments.length === 2 && !query && method === "GET") {
 		return { kind: "proxy", method: "GET", target: "/api/events", sse: true, shape: { type: "events", chatId: tutor } };
@@ -554,6 +559,8 @@ function eventFrame(chatId: string, frame: string): string | null {
 	if (name === "turn-started" || name === "turn-settled" || name === "record-changed" || name === "side-chats-changed") {
 		if (payload.chatId !== chatId) return null;
 		out = { chatId };
+	} else if (name === "learning-changed") {
+		out = {};
 	} else if (name === "compaction-changed") {
 		if (payload.chatId !== chatId || typeof payload.running !== "boolean") return null;
 		out = { chatId, running: payload.running };

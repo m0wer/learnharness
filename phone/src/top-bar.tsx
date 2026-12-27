@@ -1,4 +1,5 @@
 import { useState, useSyncExternalStore } from "react";
+import { toggleLearning } from "@/components/learning-drawer";
 import { getStatsSummary, subscribeStatsSummary } from "./stats-state";
 
 const MENU_ITEM = "flex min-h-11 items-center rounded-md px-3 text-left";
@@ -21,7 +22,8 @@ export function TopBar({ label, online, onUnpair }: { label: string; online: boo
 					</>
 				)}
 			</span>
-			<button aria-label="Menu" aria-expanded={menu} className="ml-auto flex size-11 items-center justify-center" onClick={() => (menu ? close() : setMenu(true))}>...</button>
+			<button className="ml-auto flex h-11 items-center px-3" onClick={() => { close(); toggleLearning(); }}>Learning</button>
+			<button aria-label="Menu" aria-expanded={menu} className="flex size-11 items-center justify-center" onClick={() => (menu ? close() : setMenu(true))}>...</button>
 			{menu && (
 				<div className="absolute right-2 top-full z-50 mt-1 flex min-w-48 flex-col gap-1 rounded-md border border-border bg-card p-2 shadow-md">
 					{confirming ? (
