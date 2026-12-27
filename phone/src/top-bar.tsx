@@ -1,5 +1,5 @@
 import { useState, useSyncExternalStore } from "react";
-import { toggleLearning } from "@/components/learning-drawer";
+import { toggleLearning } from "@/components/learning-panel";
 import { getStatsSummary, subscribeStatsSummary } from "./stats-state";
 
 const MENU_ITEM = "flex min-h-11 items-center rounded-md px-3 text-left";

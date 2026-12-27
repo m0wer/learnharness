@@ -782,9 +782,15 @@ try {
 			await page.bringToFront();
 			throw error;
 		});
+		await delay(400);
 		await saveShot(desktop, "learning-desktop");
-		await desktop.keyboard.press("Escape");
-		await desktop.waitForSelector('[data-testid="learning-panel"]', { hidden: true, timeout: 5000 });
+		const beside = await desktop.evaluate(() => {
+			const panel = document.querySelector('[data-testid="learning-panel"]');
+			return { inPanel: !!panel.closest("[data-right-panel]"), panelLeft: panel.getBoundingClientRect().left, chatRight: document.querySelector('[data-testid="composer"]').getBoundingClientRect().right };
+		});
+		assert.ok(beside.inPanel && beside.chatRight <= beside.panelLeft + 0.5, `the panel covers the chat: ${JSON.stringify(beside)}`);
+		await desktop.reload({ waitUntil: "domcontentloaded" });
+		await desktop.waitForFunction(() => document.querySelector('[data-right-panel] [data-testid="learning-panel"]')?.innerText.includes("Added on the computer"), { timeout: 15_000 });
 		await desktop.close();
 		await page.bringToFront();
 		pass("11d learning: Tutor saves, phone reorders and finishes, references open, computer shows the same lists");

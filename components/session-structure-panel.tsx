@@ -15,13 +15,15 @@ import { overviewPlanVisitTarget, sessionOverview, type OverviewChild, type Over
 import { overviewPlanRuns } from "./session-overview-plan";
 
 const title = "Session structure";
-const structureIntent: PanelIntent = { id: ["native-structure"] };
+export interface SessionTab { title: string; intent: PanelIntent }
+export const STRUCTURE_TAB: SessionTab = { title, intent: { id: ["native-structure"] } };
+export const LEARNING_TAB: SessionTab = { title: "Learning", intent: { id: ["native-learning"] } };
 const noSubscribe = () => () => {};
 const notShown = () => false;
 
 /** Use the session's remembered layout for the tab, not for its content
  * or filters. Returning to a session restores it without stealing focus. */
-export function useSessionStructurePanel(target: PluginSurfaceTarget | undefined) {
+export function useSessionTab(target: PluginSurfaceTarget | undefined, tab: SessionTab) {
 	const id = useId();
 	const boundary = findSurfaceBoundary(target);
 	const panel = boundary?.rightPanel;
@@ -45,7 +47,7 @@ export function useSessionStructurePanel(target: PluginSurfaceTarget | undefined
 			}
 			return true;
 		}
-		const intent = current.panelView?.[0] === "session" ? structureIntent : undefined;
+		const intent = current.panelView?.[0] === "session" ? tab.intent : undefined;
 		if (!opener && (!intent || !livePanel.isLayoutReady() || !livePanel.getLayout().entries.some(entry => entry.id[0] === intent.id[0]))) return false;
 		const entry = slot.ownerDocument.createElement("div");
 		entry.className = "relative flex min-h-0 min-w-0 flex-1 flex-col outline-none";
@@ -63,7 +65,7 @@ export function useSessionStructurePanel(target: PluginSurfaceTarget | undefined
 		slot.append(entry);
 		mount.current = { root: entry, detach };
 		current.signal.addEventListener("abort", expire, { once: true });
-		const panelEntry = { id, title, root: entry, opener, focusContent: () => focusFirstControl(entry, true), close: () => {
+		const panelEntry = { id, title: tab.title, root: entry, opener, focusContent: () => focusFirstControl(entry, true), close: () => {
 			if (intent) livePanel.forgetIntent(intent.id);
 			detach(true);
 		} };
@@ -75,7 +77,7 @@ export function useSessionStructurePanel(target: PluginSurfaceTarget | undefined
 			focusWhenPainted(entry, opener, fromShortcut);
 		}
 		return true;
-	}, [id, target]);
+	}, [id, target, tab]);
 	useLayoutEffect(() => {
 		const panel = findSurfaceBoundary(target)?.rightPanel;
 		const restore = () => attach(null);

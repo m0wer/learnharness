@@ -95,8 +95,8 @@ import type { PluginQuestionDraft } from "./session-core";
 import { SessionFind } from "@/components/session-find";
 import { jumpToSessionTarget, resolveOverviewTarget, SessionMessageNavigation } from "@/components/session-navigation";
 import type { OverviewDestination } from "./session-overview-model";
-import { SessionStructureTab, useSessionStructurePanel, type StructureOptions } from "./session-structure-panel";
-import { LearningButton, LearningDrawer } from "@/components/learning-drawer";
+import { LEARNING_TAB, SessionStructureTab, STRUCTURE_TAB, useSessionTab, type StructureOptions } from "./session-structure-panel";
+import { LearningButton, LearningPanel, LearningScreen } from "@/components/learning-panel";
 import { SelectionToolbar } from "@/components/selection-toolbar";
 import { selectionActionsFor } from "@/components/selection-action-registry";
 import { createCiteAction, type CitationEditTarget } from "@/components/citation-actions";
@@ -1860,7 +1860,8 @@ export function Chat({
 
 	const canonicalSourceIds = useMemo(() => new Set(canonicalMessages.map(message => message.id)), [canonicalMessages]);
 	const transcriptIds = useMemo(() => transcriptEntryIdentity(canonicalMessages), [canonicalMessages]);
-	const structurePanel = useSessionStructurePanel(kind === "practice" ? undefined : surfaceTarget);
+	const structurePanel = useSessionTab(kind === "practice" ? undefined : surfaceTarget, STRUCTURE_TAB);
+	const learningPanel = useSessionTab(kind === "tutor" ? surfaceTarget : undefined, LEARNING_TAB);
 	const structureButtonRef = useRef<HTMLButtonElement>(null);
 	const openStructure = structurePanel.open;
 	useEffect(() => {
@@ -2280,7 +2281,7 @@ export function Chat({
 							</button>
 						</Hint>
 					)}
-					{kind === "tutor" && <LearningButton />}
+					{kind === "tutor" && <LearningButton shown={learningPanel.shown} disabled={!surfaceTarget} onOpen={learningPanel.open} />}
 					{kind !== "practice" && (
 						<Hint label="Open session structure" side="bottom">
 							<button ref={structureButtonRef} type="button" data-testid="session-structure-chip" aria-label="Session structure" aria-expanded={structurePanel.shown}
@@ -2313,7 +2314,7 @@ export function Chat({
 
 				<SessionFind scopeRef={sessionFindScopeRef} scrollContextRef={scrollContextRef} />
 				<div ref={sessionFindScopeRef} data-page-main-body="" className="lh-chat-session-layout relative flex min-h-0 flex-1">
-				{kind === "tutor" && <LearningDrawer scrollContextRef={scrollContextRef} />}
+				{kind === "tutor" && <LearningScreen scrollContextRef={scrollContextRef} />}
 				<Conversation className="h-full min-w-0 flex-1" initial="instant" contextRef={scrollContextRef}>
 					<SessionMessageNavigation />
 					<TranscriptElementReporter onElement={setTranscriptElement} />
@@ -2537,6 +2538,7 @@ export function Chat({
 			{structurePanel.root && createPortal(<SessionStructureTab visible={structurePanel.shown} messages={messages} sideEntries={sideEntries}
 				phaseTimeline={phases} overviewId={overviewId} plan={planTree} filters={structureFilters}
 				onFilters={setStructureFilters} onJump={followStructure} />, structurePanel.root)}
+			{learningPanel.root && createPortal(<LearningPanel scrollContextRef={scrollContextRef} />, learningPanel.root)}
 		</div>
 		</CitationActionsContext.Provider>
 		</SavedDispatchReturnsContext.Provider>

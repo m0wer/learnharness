@@ -8,6 +8,7 @@ import { copyText } from "./md-blocks";
 import { useOptionalInteractionLayers } from "./interaction-layers";
 import { useServerEvent, useServerResync } from "./server-events";
 import { jumpToSessionTarget, type SessionScrollContext } from "./session-navigation";
+import { OverlayScrollArea } from "./overlay-scroll";
 import { Button } from "./ui/button";
 import { Hint } from "./ui/hint";
 import { Input } from "./ui/input";
@@ -16,11 +17,12 @@ import { Textarea } from "./ui/textarea";
 const TOGGLE = "lh:toggle-learning";
 export const toggleLearning = () => { window.dispatchEvent(new Event(TOGGLE)); };
 
-export function LearningButton() {
+export function LearningButton({ shown, disabled, onOpen }: { shown: boolean; disabled: boolean; onOpen: (opener: HTMLButtonElement) => void }) {
 	return (
-		<Hint label="Learning queue and references" side="bottom">
-			<button type="button" data-testid="learning-chip" onClick={toggleLearning}
-				className="lh-no-drag flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-border/80 px-2 py-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground transition-colors hover:border-border hover:text-foreground">
+		<Hint label="Open learning queue and references" side="bottom">
+			<button type="button" data-testid="learning-chip" aria-expanded={shown} disabled={disabled} onClick={(event) => onOpen(event.currentTarget)}
+				className={cn("lh-no-drag flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium uppercase tracking-wide transition-colors disabled:cursor-default",
+					shown ? "border-border bg-accent text-foreground" : "border-border/80 text-muted-foreground hover:border-border hover:text-foreground")}>
 				<ListTodoIcon className="size-3.5 text-primary" aria-hidden />
 				Learning
 			</button>
@@ -36,33 +38,53 @@ const ICON = "size-10 shrink-0 text-muted-foreground md:size-8";
 type Change = (change: LearningChange) => Promise<boolean>;
 type Jump = (messageId: string) => boolean;
 
-export function LearningDrawer({ scrollContextRef }: { scrollContextRef: RefObject<SessionScrollContext | null> }) {
+type ScrollContextRef = RefObject<SessionScrollContext | null>;
+
+function jumpToMessage(messageId: string, context: SessionScrollContext | null, beforeJump?: () => void): boolean {
+	const transcript = context?.scrollRef.current;
+	if (!context || !transcript) return false;
+	const target = transcript.ownerDocument.getElementById(messageAnchorId(messageId))
+		?? transcript.querySelector<HTMLElement>(`[data-source-message-id="${CSS.escape(messageId)}"]`);
+	if (!target || !transcript.contains(target)) return false;
+	beforeJump?.();
+	jumpToSessionTarget(target, transcript, context);
+	return true;
+}
+
+/** The phone has no room for a side panel, so its top bar opens the same
+ *  lists over the whole conversation. */
+export function LearningScreen({ scrollContextRef }: { scrollContextRef: ScrollContextRef }) {
+	const layers = useOptionalInteractionLayers();
 	const [open, setOpen] = useState(false);
+	const screen = useRef<HTMLDivElement>(null);
+	const close = () => setOpen(false);
 	useEffect(() => {
 		const toggle = () => setOpen((value) => !value);
 		window.addEventListener(TOGGLE, toggle);
 		return () => window.removeEventListener(TOGGLE, toggle);
 	}, []);
-	const jump = useCallback<Jump>((messageId) => {
-		const context = scrollContextRef.current;
-		const transcript = context?.scrollRef.current;
-		if (!context || !transcript) return false;
-		const target = transcript.ownerDocument.getElementById(messageAnchorId(messageId))
-			?? transcript.querySelector<HTMLElement>(`[data-source-message-id="${CSS.escape(messageId)}"]`);
-		if (!target || !transcript.contains(target)) return false;
-		if (window.matchMedia("(max-width: 767px)").matches) setOpen(false);
-		jumpToSessionTarget(target, transcript, context);
-		return true;
-	}, [scrollContextRef]);
-	return open ? <LearningPanel onClose={() => setOpen(false)} onJump={jump} /> : null;
+	useEffect(() => { if (open) screen.current?.focus({ preventScroll: true }); }, [open]);
+	if (!open) return null;
+	return (
+		<div ref={screen} tabIndex={-1} className="absolute inset-0 z-40 flex flex-col bg-background outline-none"
+			onKeyDown={(event) => {
+				if (event.key !== "Escape") return;
+				layers?.claimEscape(event);
+				event.stopPropagation();
+				close();
+			}}>
+			<LearningPanel scrollContextRef={scrollContextRef} onClose={close} />
+		</div>
+	);
 }
 
-export function LearningPanel({ onClose, onJump }: { onClose: () => void; onJump: Jump }) {
-	const layers = useOptionalInteractionLayers();
+/** Fills its container: a right panel tab on the computer, or the phone screen
+ *  (which passes onClose because it has no tab strip). */
+export function LearningPanel({ scrollContextRef, onClose }: { scrollContextRef: ScrollContextRef; onClose?: () => void }) {
+	const onJump: Jump = (messageId) => jumpToMessage(messageId, scrollContextRef.current, onClose);
 	const [view, setView] = useState<LearningView | null>(null);
 	const [error, setError] = useState("");
 	const [tab, setTab] = useState<"queue" | "references">("queue");
-	const heading = useRef<HTMLHeadingElement>(null);
 	const latest = useRef(0);
 
 	const request = useCallback(async (change?: LearningChange): Promise<boolean> => {
@@ -85,32 +107,23 @@ export function LearningPanel({ onClose, onJump }: { onClose: () => void; onJump
 	useEffect(refresh, [refresh]);
 	useServerEvent("learning-changed", refresh);
 	useServerResync(refresh);
-	useEffect(() => { heading.current?.focus({ preventScroll: true }); }, []);
 
 	return (
-		<section aria-labelledby="learning-title" data-testid="learning-panel"
-			onKeyDown={(event) => {
-				if (event.key !== "Escape") return;
-				layers?.claimEscape(event);
-				event.stopPropagation();
-				onClose();
-			}}
-			className="absolute inset-y-0 right-0 z-40 flex w-full flex-col border-l border-border bg-background text-sm md:w-[27rem] md:shadow-lg">
-			<div className="flex items-center gap-1 border-b border-border py-1 pl-4 pr-1">
-				<h2 id="learning-title" ref={heading} tabIndex={-1} className="mr-auto font-title text-xl outline-none">Learning</h2>
+		<section aria-label="Learning" data-testid="learning-panel" className="flex min-h-0 flex-1 flex-col font-ui text-sm">
+			<div className="flex shrink-0 items-center gap-1 border-b border-border px-3 py-1">
 				{(["queue", "references"] as const).map((name) => (
-					<Button key={name} variant={tab === name ? "secondary" : "ghost"} size="sm" className={ACTION} aria-pressed={tab === name} onClick={() => setTab(name)}>
+					<Button key={name} data-overview-control="" variant={tab === name ? "secondary" : "ghost"} size="sm" className={ACTION} aria-pressed={tab === name} onClick={() => setTab(name)}>
 						{name === "queue" ? "Queue" : "References"}
 					</Button>
 				))}
-				<Button variant="ghost" size="icon" className={ICON} aria-label="Close" onClick={onClose}><XIcon /></Button>
+				{onClose && <Button variant="ghost" size="icon" className={cn(ICON, "ml-auto")} aria-label="Close" onClick={onClose}><XIcon /></Button>}
 			</div>
 			{error && <p role="alert" className="border-b border-border px-4 py-2 text-destructive">{error}</p>}
-			<div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[calc(env(safe-area-inset-bottom,0px)+1.5rem)] pt-3">
+			<OverlayScrollArea className="relative overscroll-contain px-3 pb-[calc(env(safe-area-inset-bottom,0px)+1.5rem)] pt-3">
 				{!view ? !error && <p className="text-muted-foreground">Loading...</p>
 					: tab === "queue" ? <Queue items={view.items} change={request} onJump={onJump} />
 					: <References references={view.references} change={request} onJump={onJump} />}
-			</div>
+			</OverlayScrollArea>
 		</section>
 	);
 }
@@ -154,9 +167,10 @@ function Queue({ items, change, onJump }: { items: LearningItem[]; change: Chang
 function Group({ title, count, folded, children }: { title: string; count: number; folded?: boolean; children: ReactNode }) {
 	return (
 		<details open={!folded} className="group mb-4">
-			<summary className="flex min-h-9 cursor-pointer list-none items-center gap-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+			<summary className="flex min-h-9 cursor-pointer list-none items-center gap-2 px-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">
 				{title} <span className="tabular-nums">{count}</span>
-				<ChevronDownIcon className="ml-auto size-4 -rotate-90 transition-transform group-open:rotate-0" aria-hidden />
+				<span className="flex-1 border-t border-dotted border-border" aria-hidden />
+				<ChevronDownIcon className="size-4 -rotate-90 transition-transform group-open:rotate-0" aria-hidden />
 			</summary>
 			{children}
 		</details>
@@ -171,8 +185,8 @@ function Row({ title, detail, number, actions, children }: { title: string; deta
 				<button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex min-h-10 min-w-0 flex-1 gap-2 rounded-md px-1 py-1.5 text-left hover:bg-accent">
 					{number !== undefined && <span className="w-5 shrink-0 text-right tabular-nums text-muted-foreground">{number}</span>}
 					<span className="min-w-0 flex-1">
-						<span className="block wrap-anywhere">{title}</span>
-						{detail && <span className={cn("block text-xs text-muted-foreground wrap-anywhere", !open && "line-clamp-2")}>{detail}</span>}
+						<span className="block font-prose text-(length:--lh-prose-size) leading-snug wrap-anywhere">{title}</span>
+						{detail && <span className={cn("block font-prose text-[length:calc(var(--lh-prose-size)*0.875)] leading-snug text-muted-foreground wrap-anywhere", !open && "line-clamp-2")}>{detail}</span>}
 					</span>
 				</button>
 				{actions}

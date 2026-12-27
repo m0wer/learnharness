@@ -5,20 +5,21 @@ import { afterEach, beforeEach, test } from "node:test";
 import { createRoot, type Root } from "react-dom/client";
 import { parseHTML } from "linkedom";
 import { ServerEventsProvider } from "../components/server-events.tsx";
-import { LearningPanel } from "../components/learning-drawer.tsx";
+import { LearningPanel } from "../components/learning-panel.tsx";
 
 const dom = parseHTML("<html><body></body></html>");
 class Source { static OPEN = 1; readyState = 1; addEventListener() {} removeEventListener() {} close() {} }
-Object.assign(globalThis, { window: dom.window, document: dom.document, Element: dom.window.Element, HTMLElement: dom.window.HTMLElement, EventSource: Source, IS_REACT_ACT_ENVIRONMENT: true });
+Object.assign(globalThis, { window: dom.window, document: dom.document, Element: dom.window.Element, HTMLElement: dom.window.HTMLElement, EventSource: Source, MutationObserver: dom.window.MutationObserver, ResizeObserver: class { observe() {} disconnect() {} }, IS_REACT_ACT_ENVIRONMENT: true });
 
 const entry = (id: string, title: string, extra: object) => ({ id, rev: 3, title, addedBy: "tutor", createdAt: "", updatedAt: "", ...extra });
 const view = {
 	items: [entry("i1", "Cofactors", { kind: "topic", status: "open", reason: "We were here", messageId: "m1" }), entry("i2", "MuSig2", { kind: "topic", status: "open" }), entry("i3", "Group order", { kind: "gap", status: "open" }), entry("i4", "FRI", { kind: "topic", status: "parked" })],
 	references: [entry("r1", "Pairings", { kind: "video", used: false, url: "https://v.org/1" }), entry("r2", "Notes", { kind: "paper", used: false, path: "~/books/n.pdf" })],
 };
-let root: Root, host: HTMLElement, sent: any[], reply: () => { status: number; body: unknown }, jumps: string[];
+Object.defineProperties(dom.window.HTMLElement.prototype, { clientHeight: { value: 100 }, scrollHeight: { value: 100 } });
+let root: Root, host: HTMLElement, sent: any[], reply: () => { status: number; body: unknown };
 beforeEach(async () => {
-	sent = []; jumps = [];
+	sent = [];
 	reply = () => ({ status: 200, body: view });
 	globalThis.fetch = (async (_url: string, init?: RequestInit) => {
 		if (init?.method === "POST") sent.push(JSON.parse(String(init.body)));
@@ -28,7 +29,7 @@ beforeEach(async () => {
 	host = document.createElement("div");
 	document.body.append(host);
 	root = createRoot(host);
-	await act(async () => root.render(<ServerEventsProvider><LearningPanel onClose={() => {}} onJump={(id) => { jumps.push(id); return false; }} /></ServerEventsProvider>));
+	await act(async () => root.render(<ServerEventsProvider><LearningPanel scrollContextRef={{ current: null }} /></ServerEventsProvider>));
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 const button = (name: string) => [...host.querySelectorAll("button")].find((element) => (element.getAttribute("aria-label") ?? element.textContent) === name)!;
@@ -44,7 +45,6 @@ test("the queue groups entries, reorders within a group and finishes with the cu
 	assert.ok(button("Move up: Cofactors").hasAttribute("disabled"));
 	await click(row("Cofactors"));
 	await click(button("Show in chat"));
-	assert.deepEqual(jumps, ["m1"]);
 	assert.ok(button("Not in this chat"));
 });
 

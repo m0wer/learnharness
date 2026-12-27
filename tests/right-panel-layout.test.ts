@@ -197,8 +197,8 @@ test("native demo layout is v2, session-only and stores only an exact steer ID",
 	]) assert.equal(readViews(raw), undefined, raw.slice(0, 100));
 });
 
-test("Structure layout restores only tab placement for the exact session", () => {
-	const structure: PanelIntent = { id: ["native-structure"] };
+for (const name of ["native-structure", "native-learning"] as const) test(`${name} layout restores only tab placement for the exact session`, () => {
+	const structure: PanelIntent = { id: [name] };
 	const plan: PanelIntent = { id: ["native-plan"] };
 	const backing = preference();
 	const store = createPanelLayoutStore(backing);
