@@ -4,6 +4,8 @@ A Core LearnHarness plugin: generate fact-recall cues from your graph or uploade
 
 ## Core plugin and source reference
 
+In the personal Tutor fork, enabling this plugin also makes `card_save` available in future Tutor turns. Tutor-created questions appear in a Tutor deck and in **Learning → Cards**. Only those specific cues are shared with the paired phone. An existing deck with the same name is not adopted. Suspending a card skips scheduled reviews and Tutor practice without deleting review history. Older cards keep their schedules and are not automatically shared.
+
 Enable Flashcards in **Settings → Core plugins**. The app supplies and updates its code;
 its writable records live under `<learning data>/core-plugin-data/flashcards/`.
 This source project is reference material, not an installable Community copy:

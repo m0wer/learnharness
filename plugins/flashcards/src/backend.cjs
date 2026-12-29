@@ -21,6 +21,13 @@ const memberships = (s, id) => s.decks.filter(d => d.propositionIds.includes(id)
 const isLocal = p => p.origin === 'file' || p.origin === 'manual';
 const reviewConfiguration = s => fingerprint({ retention: s.retention, learningSteps: s.learningSteps, relearningSteps: s.relearningSteps, dayStart: s.dayStart, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
 const fail = (message) => { throw new Error(message); };
+const TUTOR_TICKET_LIMIT = 20;
+const cardName = question => question.trim().replace(/\s+/g, ' ');
+const questionKey = question => cardName(question).normalize('NFC').toLowerCase();
+const reviewable = c => !c.deleted && !c.tutor?.suspended;
+const tutorCards = s => Object.values(s.propositions).filter(p => p.origin === 'manual').flatMap(p =>
+  p.cues.filter(c => !c.deleted && typeof c.tutor?.suspended === 'boolean' && typeof c.tutor.deckId === 'string' &&
+    c.tutor.deckId && (c.tutor.messageId === undefined || typeof c.tutor.messageId === 'string')).map(c => ({ p, c })));
 function requiredText(value, label) { if (typeof value !== 'string' || !value.trim()) fail(`${label} must not be blank.`); return value; }
 function validateSettings(patch, old) {
   const allowed = new Set(['retention', 'learningSteps', 'relearningSteps', 'dayStart', 'chunkBudget', 'modelOverride', 'thinkingOverride']);
@@ -133,7 +140,7 @@ function activate(ctx) {
     alive(); const s = store.get(), live = liveIds(s), now = Date.now();
     const newCounts = counts(s, now);
     const propositions = Object.values(s.propositions).map(p => ({ ...p, memberships: memberships(s, p.id), archived: !live.has(p.id) }));
-    const decks = s.decks.map(d => ({ ...d, newToday: newCounts[d.id], due: propositions.filter(p => !p.archived && d.propositionIds.includes(p.id) && p.cues.some(c => !c.deleted) && p.schedule.state !== 0 && scheduler.isDue(p.schedule, now, s.settings.dayStart)).length }));
+    const decks = s.decks.map(d => ({ ...d, newToday: newCounts[d.id], due: propositions.filter(p => !p.archived && d.propositionIds.includes(p.id) && p.cues.some(reviewable) && p.schedule.state !== 0 && scheduler.isDue(p.schedule, now, s.settings.dayStart)).length }));
     const b = s.batches.at(-1);
     const batch = b ? { ...b, kind: b.kind ?? 'graph', chunks: b.chunks.map(c => {
       if (applicationErrors.has(c.id)) return { ...c, error: applicationErrors.get(c.id) };
@@ -488,15 +495,16 @@ function activate(ctx) {
     return { decks: ds, ids };
   }
   function reviewCues(p, scope) {
-    const active = p.cues.filter(c => !c.deleted);
+    const active = p.cues.filter(reviewable);
     if (scope.cueIds === undefined) return active;
     const pinned = [1, 3].includes(p.schedule.state) && active.find(c => c.id === p.learningCueId);
     // Do not switch away from an active learning cue just because it is unselected.
     if (pinned && !scope.cueIds.includes(pinned.id)) return [];
     return active.filter(c => scope.cueIds.includes(c.id));
   }
-  function validTicket(id, mustReveal = false, now = Date.now()) {
-    const t = tickets.get(id) ?? fail('This review expired. Load the next card.');
+  function validTicket(id, tutor, mustReveal = false, now = Date.now()) {
+    const t = tickets.get(id);
+    if (!t || t.tutor !== tutor) fail('This review expired. Load the next card.');
     const s = store.get(), p = prop(s, t.propositionId);
     if (p.version !== t.version || reviewConfiguration(s.settings) !== t.settingsHash || scheduler.studyDay(now, s.settings.dayStart) !== t.day) fail('This review changed elsewhere. Load the next card.');
     if (!isLocal(p) && !graphNow().propositions.some(n => n.id === p.id)) fail('The proposition is no longer in the graph.');
@@ -508,8 +516,8 @@ function activate(ctx) {
     else if (!scheduler.isDue(p.schedule, now, s.settings.dayStart)) fail('This proposition is not due.');
     return { t, p, c, s };
   }
-  register('next-review', scope => {
-    const s = store.get(), live = liveIds(s), now = Date.now();
+  function reviewQueue(s, scope, now) {
+    const live = liveIds(s);
     const selection = scopeIds(s, scope), used = counts(s, now);
     const candidates = selection.ids.map(id => s.propositions[id]).filter(p => p && live.has(p.id) && reviewCues(p, scope).length);
     const ready = candidates.filter(p => p.schedule.state !== 0 && scheduler.isDue(p.schedule, now, s.settings.dayStart));
@@ -524,7 +532,7 @@ function activate(ctx) {
     }
     if (!p) {
       const future = candidates.filter(p => [1, 3].includes(p.schedule.state) && p.schedule.due > now).map(p => p.schedule.due);
-      return { ticket: null, ...(future.length ? { nextDue: Math.min(...future) } : {}), remaining: 0 };
+      return { p: null, ...(future.length ? { nextDue: Math.min(...future) } : {}), remaining: 0 };
     }
     // Count introductions in the same deterministic admission order without
     // consuming allowances, changing schedules, or making additional cue choices.
@@ -536,34 +544,110 @@ function activate(ctx) {
       introduced.add(candidate.id); remaining++;
       for (const id of memberships(s, candidate.id)) simulated[id]++;
     }
+    return { p, admittingDeckId, remaining };
+  }
+  function chooseReviewCue(p, scope) {
     const active = reviewCues(p, scope);
-    const chosen = ([1, 3].includes(p.schedule.state) && active.find(c => c.id === p.learningCueId)) || scheduler.chooseCue(active);
+    return ([1, 3].includes(p.schedule.state) && active.find(c => c.id === p.learningCueId)) || scheduler.chooseCue(active);
+  }
+  function issueTicket(s, now, p, cue, scope, admittingDeckId, tutor) {
     const id = randomUUID();
-    tickets.set(id, { id, propositionId: p.id, cueId: chosen.id, version: p.version, settingsHash: reviewConfiguration(s.settings), day: scheduler.studyDay(now, s.settings.dayStart), scope: structuredClone(scope), admittingDeckId, revealed: false });
-    return { ticket: { id, propositionId: p.id, cueId: chosen.id, question: chosen.question, propositionName: p.name }, remaining };
-  });
-  register('reveal-review', ({ ticketId }) => {
+    tickets.set(id, { id, propositionId: p.id, cueId: cue.id, version: p.version, settingsHash: reviewConfiguration(s.settings), day: scheduler.studyDay(now, s.settings.dayStart), scope: structuredClone(scope), admittingDeckId, tutor, revealed: false });
+    return id;
+  }
+  function reveal(ticketId, tutor) {
     const now = Date.now();
-    const { t, p, c, s } = validTicket(ticketId, false, now); t.revealed = true;
+    const { t, p, c, s } = validTicket(ticketId, tutor, false, now); t.revealed = true;
     const previews = scheduler.preview(p.schedule, now, s.settings);
     return { answer: c.answer, intervals: Object.fromEntries([1, 2, 3, 4].map(r => [r, previews[r].state === 2 ? previews[r].scheduled_days * 86400000 : previews[r].due - now])) };
-  });
-  register('rate-review', ({ ticketId, rating, requestId }) => {
+  }
+  function rate({ ticketId, rating, requestId }, tutor) {
     requiredText(requestId, 'Request ID');
-    const previous = store.get().reviews.find(r => r.requestId === requestId);
+    const previous = store.get().reviews.find(r => (r.tutor === true) === tutor && r.requestId === requestId);
     if (previous) { if (previous.ticketId !== ticketId || previous.rating !== rating) fail('This request ID was already used for different work.'); return { ok: true }; }
     if (![1, 2, 3, 4].includes(rating)) fail('Invalid rating.');
-    const now = Date.now(), { t } = validTicket(ticketId, true, now);
+    const now = Date.now(), { t } = validTicket(ticketId, tutor, true, now);
     change(s => {
       const p = prop(s, t.propositionId), c = p.cues.find(c => c.id === t.cueId);
       const before = p.schedule, introduced = p.firstReviewedAt == null;
       p.schedule = scheduler.rate(before, rating, now, s.settings);
       p.learningCueId = [1, 3].includes(p.schedule.state) ? c.id : null;
       p.firstReviewedAt ??= now; c.latestRating = rating; c.lastReviewedAt = now; p.version++;
-      s.reviews.push({ id: randomUUID(), requestId, ticketId, propositionId: p.id, cueId: c.id, rating, at: now, before, after: p.schedule, introduced, deckIds: introduced ? memberships(s, p.id) : [], settings: structuredClone(s.settings) });
+      s.reviews.push({ id: randomUUID(), requestId, ticketId, ...(tutor && { tutor: true }), propositionId: p.id, cueId: c.id, rating, at: now, before, after: p.schedule, introduced, deckIds: introduced ? memberships(s, p.id) : [], settings: structuredClone(s.settings) });
     });
     tickets.delete(ticketId); return { ok: true };
+  }
+  register('next-review', scope => {
+    const s = store.get(), now = Date.now();
+    const { p, admittingDeckId, ...status } = reviewQueue(s, scope, now);
+    if (!p) return { ticket: null, ...status };
+    const cue = chooseReviewCue(p, scope);
+    const id = issueTicket(s, now, p, cue, scope, admittingDeckId, false);
+    return { ticket: { id, propositionId: p.id, cueId: cue.id, question: cue.question, propositionName: p.name }, ...status };
   });
+  register('reveal-review', ({ ticketId }) => reveal(ticketId, false));
+  register('rate-review', input => rate(input, false));
+
+  function tutorScope(s) {
+    const active = tutorCards(s).filter(({ c }) => reviewable(c));
+    return { propositionIds: active.map(({ p }) => p.id), cueIds: active.map(({ c }) => c.id) };
+  }
+  function currentTutorCard(s, id, version) {
+    const card = tutorCards(s).find(({ c }) => c.id === id) ?? fail('Tutor card not found.');
+    if (card.p.version !== version) fail('This card changed elsewhere. Reload before saving.');
+    return card;
+  }
+  register('tutor-list', () => {
+    const s = store.get();
+    const { remaining, nextDue } = reviewQueue(s, tutorScope(s), Date.now());
+    const cards = tutorCards(s).map(({ p, c }) => ({ id: c.id, question: c.question, answer: c.answer, version: p.version, ...(c.tutor.messageId ? { messageId: c.tutor.messageId } : {}), suspended: c.tutor.suspended }));
+    return { cards, ready: remaining, ...(nextDue === undefined ? {} : { nextDue }) };
+  });
+  register('tutor-add', ({ question, answer, messageId }) => {
+    requiredText(question, 'Question'); requiredText(answer, 'Answer');
+    if (messageId !== undefined) requiredText(messageId, 'Message ID');
+    const key = questionKey(question), existing = tutorCards(store.get()).find(({ c }) => questionKey(c.question) === key);
+    if (existing) return { id: existing.c.id, created: false };
+    return change(s => {
+      let destination = tutorCards(s).map(({ c }) => s.decks.find(d => d.id === c.tutor.deckId)).find(Boolean);
+      if (!destination) { destination = { id: randomUUID(), name: 'Tutor', newLimit: 20, propositionIds: [] }; s.decks.push(destination); }
+      const cue = { id: randomUUID(), question, answer, latestRating: null, tutor: { deckId: destination.id, suspended: false, ...(messageId === undefined ? {} : { messageId }) } };
+      const p = { id: `manual:${randomUUID()}`, origin: 'manual', name: cardName(question), statement: '', cues: [cue], schedule: scheduler.createSchedule(), firstReviewedAt: null, learningCueId: null, version: 1 };
+      s.propositions[p.id] = p; destination.propositionIds.push(p.id);
+      return { id: cue.id, created: true };
+    });
+  });
+  register('tutor-edit', ({ id, version, question, answer }) => {
+    requiredText(question, 'Question'); requiredText(answer, 'Answer');
+    change(s => {
+      const { p, c } = currentTutorCard(s, id, version);
+      if (p.name === cardName(c.question)) p.name = cardName(question);
+      c.question = question; c.answer = answer; p.version++;
+    });
+    return { ok: true };
+  });
+  register('tutor-suspend', ({ id, version, suspended }) => {
+    if (typeof suspended !== 'boolean') fail('Invalid suspension state.');
+    change(s => { const { p, c } = currentTutorCard(s, id, version); c.tutor.suspended = suspended; p.version++; });
+    return { ok: true };
+  });
+  register('tutor-delete', ({ id, version }) => {
+    currentTutorCard(store.get(), id, version);
+    deleteContent({ cueIds: [id], deleteEmptyDecks: true, revision: store.get().revision, requestId: randomUUID() });
+    return { ok: true };
+  });
+  register('tutor-next', () => {
+    const s = store.get(), now = Date.now(), scope = tutorScope(s);
+    const { p, admittingDeckId, ...status } = reviewQueue(s, scope, now);
+    if (!p) return { ticket: null, ...status };
+    const cue = chooseReviewCue(p, scope);
+    const id = issueTicket(s, now, p, cue, { propositionIds: [p.id], cueIds: [cue.id] }, admittingDeckId, true);
+    const outstanding = [...tickets.values()].filter(t => t.tutor);
+    for (const stale of outstanding.slice(0, -TUTOR_TICKET_LIMIT)) tickets.delete(stale.id);
+    return { ticket: { id, cueId: cue.id, question: cue.question }, ...status };
+  });
+  register('tutor-reveal', ({ ticketId }) => reveal(ticketId, true));
+  register('tutor-rate', input => rate(input, true));
   const cleanup = () => { disposed = true; for (const stop of observers.values()) stop(); observers.clear(); preflights.clear(); tickets.clear(); };
   ctx.cleanup(cleanup);
 }

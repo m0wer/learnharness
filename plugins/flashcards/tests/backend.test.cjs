@@ -1213,3 +1213,101 @@ test('settings validate atomically and model resolution fails explicitly without
   assert.equal(h.workers.starts, 0);
   assert.deepEqual(h.state().propositions, []);
 });
+
+test('tutor add creates one tagged card atomically in a dedicated deck, deduplicates normalized questions and survives restart', async t => {
+  const h = harness(t, graph());
+  await h.call('create-deck', { name: 'Tutor' });
+  const unrelated = h.state().decks[0];
+  h.resolveCatalog = () => { throw new Error('Tutor cards must not resolve a model'); };
+  assert.deepEqual(await h.call('tutor-list'), { cards: [], ready: 0 });
+  const before = h.disk(), rename = t.mock.method(fs, 'renameSync', () => { throw new Error('Synthetic tutor save failure'); });
+  try { await assert.rejects(h.call('tutor-add', { question: 'What is  FSRS?', answer: 'A scheduler' }), /tutor save failure/); }
+  finally { rename.mock.restore(); }
+  assert.deepEqual(h.disk(), before);
+  const added = await h.call('tutor-add', { question: 'What is  FSRS?', answer: 'A scheduler', messageId: 'm1' });
+  assert.equal(added.created, true);
+  assert.deepEqual(await h.call('tutor-add', { question: '  what is\nfsrs? ', answer: 'Other' }), { id: added.id, created: false });
+  const second = await h.call('tutor-add', { question: 'Second?', answer: 'Yes' });
+  assert.deepEqual(await h.call('tutor-list'), { cards: [
+    { id: added.id, question: 'What is  FSRS?', answer: 'A scheduler', version: 1, messageId: 'm1', suspended: false },
+    { id: second.id, question: 'Second?', answer: 'Yes', version: 1, suspended: false },
+  ], ready: 2 });
+  const decks = h.state().decks;
+  assert.equal(decks.length, 2); assert.deepEqual(decks[0].propositionIds, []); assert.equal(decks[0].id, unrelated.id);
+  assert.equal(decks[1].name, 'Tutor'); assert.equal(decks[1].propositionIds.length, 2);
+  await h.call('save-deck', { id: decks[1].id, name: 'Renamed' });
+  h.activate();
+  await h.call('tutor-add', { question: 'Third?', answer: 'Yes' });
+  assert.equal(h.state().decks.length, 2); assert.equal(h.state().decks[1].propositionIds.length, 3);
+  for (const patch of [{ question: ' ' }, { answer: '' }, { messageId: 3 }]) await assert.rejects(h.call('tutor-add', { question: 'Q', answer: 'A', ...patch }), /blank/);
+  assert.equal(h.workers.starts, 0);
+});
+
+test('tutor edit, suspend and delete reject stale versions and unrelated cards, and suspension excludes ordinary review', async t => {
+  let now = +new Date(2026, 0, 2, 12); t.mock.method(Date, 'now', () => now);
+  const h = harness(t); await h.generate(cards('p1', 'Graph cue'));
+  const graphCue = h.state().propositions[0].cues[0];
+  const { id } = await h.call('tutor-add', { question: 'Tutor?', answer: 'Yes', messageId: 'm1' });
+  const before = h.disk();
+  for (const [name, patch] of [['tutor-edit', { question: 'Q', answer: 'A' }], ['tutor-suspend', { suspended: true }], ['tutor-delete', {}]]) {
+    await assert.rejects(h.call(name, { id, version: 0, ...patch }), /changed elsewhere/);
+    await assert.rejects(h.call(name, { id: graphCue.id, version: h.state().propositions[0].version, ...patch }), /Tutor card not found/);
+  }
+  await assert.rejects(h.call('tutor-suspend', { id, version: 1, suspended: 'yes' }), /Invalid suspension/);
+  assert.deepEqual(h.disk(), before);
+  assert.deepEqual(await h.call('tutor-edit', { id, version: 1, question: 'Edited?', answer: 'Still' }), { ok: true });
+  const own = () => h.state().propositions.find(p => p.cues.some(c => c.id === id));
+  assert.equal(own().name, 'Edited?');
+  await h.grade({ propositionIds: [own().id] }, 1);
+  now += 60000;
+  const { ticket } = await h.call('tutor-next');
+  assert.equal(ticket.cueId, id);
+  assert.deepEqual(await h.call('tutor-suspend', { id, version: own().version, suspended: true }), { ok: true });
+  await assert.rejects(h.call('tutor-reveal', { ticketId: ticket.id }), /changed elsewhere/);
+  assert.deepEqual(await h.call('tutor-next'), { ticket: null, remaining: 0 });
+  assert.equal((await h.call('next-review', { propositionIds: [own().id] })).ticket, null);
+  assert.equal((await h.call('next-review', { cueIds: [id] })).ticket, null);
+  assert.equal(h.state().decks.find(d => d.name === 'Tutor').due, 0);
+  assert.deepEqual(await h.call('tutor-add', { question: 'edited?', answer: 'x' }), { id, created: false });
+  assert.equal((await h.call('tutor-list')).cards[0].suspended, true);
+  await h.call('tutor-suspend', { id, version: own().version, suspended: false });
+  assert.equal(h.state().decks.find(d => d.name === 'Tutor').due, 1);
+  assert.equal((await h.call('tutor-next')).ticket.cueId, id);
+  assert.deepEqual(await h.call('tutor-delete', { id, version: own().version }), { ok: true });
+  assert.deepEqual(await h.call('tutor-list'), { cards: [], ready: 0 });
+  assert.equal(h.state().decks.some(d => d.name === 'Tutor'), false);
+  assert.equal(h.state().propositions[0].cues[0].id, graphCue.id);
+});
+
+test('tutor review uses only tagged cues and tutor tickets, grades once and bounds abandoned tickets', async t => {
+  let now = +new Date(2026, 0, 2, 12); t.mock.method(Date, 'now', () => now);
+  const h = harness(t); await h.generate(cards('p1', 'Graph cue'));
+  const normal = (await h.call('next-review')).ticket;
+  const { id } = await h.call('tutor-add', { question: 'Tutor?', answer: 'Yes' });
+  const own = () => h.state().propositions.find(p => p.cues.some(c => c.id === id));
+  await h.call('create-cue', { propositionId: own().id, question: 'Native extra', answer: 'Hidden', requestId: 'extra' });
+  const first = await h.call('tutor-next');
+  assert.deepEqual(first, { ticket: { id: first.ticket.id, cueId: id, question: 'Tutor?' }, remaining: 1 });
+  for (let i = 0; i < 40; i++) assert.equal((await h.call('tutor-next')).ticket.cueId, id);
+  await assert.rejects(h.call('tutor-reveal', { ticketId: first.ticket.id }), /expired/);
+  await h.call('reveal-review', { ticketId: normal.id });
+  await assert.rejects(h.call('tutor-reveal', { ticketId: normal.id }), /expired/);
+  await assert.rejects(h.call('tutor-rate', { ticketId: normal.id, rating: 3, requestId: 'normal' }), /expired/);
+  const { ticket } = await h.call('tutor-next');
+  await assert.rejects(h.call('reveal-review', { ticketId: ticket.id }), /expired/);
+  await assert.rejects(h.call('tutor-rate', { ticketId: ticket.id, rating: 1, requestId: 'grade' }), /Reveal/);
+  const revealed = await h.call('tutor-reveal', { ticketId: ticket.id });
+  assert.equal(revealed.answer, 'Yes'); assert.equal(revealed.intervals[1], 60000);
+  const grade = { ticketId: ticket.id, rating: 1, requestId: 'grade' };
+  assert.deepEqual(await h.call('tutor-rate', grade), { ok: true });
+  h.activate();
+  assert.deepEqual(await h.call('tutor-rate', grade), { ok: true });
+  await assert.rejects(h.call('tutor-rate', { ...grade, rating: 4 }), /different work/);
+  await assert.rejects(h.call('rate-review', grade), /expired/);
+  assert.equal(h.disk().reviews.length, 1); assert.equal(own().schedule.reps, 1);
+  assert.deepEqual(await h.call('tutor-next'), { ticket: null, nextDue: now + 60000, remaining: 0 });
+  const listed = await h.call('tutor-list');
+  assert.equal(listed.ready, 0); assert.equal(listed.nextDue, now + 60000); assert.equal(listed.cards.length, 1);
+  now += 60000;
+  assert.equal((await h.call('tutor-next')).ticket.cueId, id);
+});
