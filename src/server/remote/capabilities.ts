@@ -1,6 +1,7 @@
 import { DICTATION_ENGINES, isDictationEngineId } from "../../core/dictation.ts";
 import { ChatInputError, parseChatInput, parseDismissInput, parseUserSteerInput } from "../../core/input-events.ts";
 import { LearningError, parseLearningChange } from "../../core/learning.ts";
+import { parseCardOperation } from "../tutor-cards.ts";
 import { parseSideAskInput, parseSideOpenInput, SideChatInputError } from "../../core/side-chat.ts";
 import { BUILTIN_THEMES } from "../../core/themes.ts";
 import { decodeB64u, MAX_REQUEST_BODY_BYTES, utf8Decode, type ReqMessage } from "../../remote/protocol.ts";
@@ -488,6 +489,10 @@ async function plan(ctx: Ctx, request: TextRequest, uploads?: UploadOptions): Pr
 	}
 	const tutor = await tutorId(ctx);
 	if (tutor === null) throw refuse();
+	if (root === "learning" && segments.length === 3 && segments[2] === "cards" && !query) {
+		if (method === "GET") return proxy("GET", "/api/learning/cards");
+		if (method === "POST") return proxy("POST", "/api/learning/cards", RAW, { body: validated(() => parseCardOperation(jsonBody(bodyText(request)))) });
+	}
 	if (root === "learning" && segments.length === 2 && !query) {
 		if (method === "GET") return proxy("GET", "/api/learning");
 		if (method === "POST") return proxy("POST", "/api/learning", RAW, { body: validated(() => parseLearningChange(jsonBody(bodyText(request)))) });

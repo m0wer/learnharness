@@ -38,7 +38,8 @@ import { readSettings } from "../store/settings.ts";
 import { collectToolCallIds } from "./pi/call-ids.ts";
 import { providerEventNote } from "../agent/provider-events.ts";
 import { effectiveSettings, stores } from "./stores.ts";
-import { getPluginAgentContributions, getPluginHost } from "./plugins.ts";
+import { getPluginHost } from "./plugins.ts";
+import { tutorCards } from "./tutor-cards.ts";
 import { preparePluginQuestionSubmission, reconcilePluginQuestionCompatibility, type QuestionTypeResolver } from "./plugin-questions.ts";
 import { searchAvailable, searchProvider } from "./search.ts";
 import { prepareSubmissionImages, prepareSubmissionImageChannels, prepareProblemSubmissionImageChannels, submissionImagePolicyKey } from "./submission-images.ts";
@@ -539,8 +540,13 @@ export async function handleChatInput(
 		chatId,
 	);
 	let pluginContributions: AgentBuildOptions["pluginContributions"];
+	let cards: ReturnType<typeof tutorCards> = null;
 	if (!buildAgent) {
-		try { pluginContributions = await getPluginAgentContributions(); }
+		try {
+			const host = await getPluginHost();
+			pluginContributions = host.agentContributions;
+			if (record.kind === "tutor") cards = tutorCards(host);
+		}
 		catch (error) {
 			// Plugin startup failures must not make the native lesson unusable.
 			console.error("[plugins] Agent contributions unavailable:", error);
@@ -897,6 +903,7 @@ export async function handleChatInput(
 	// split, no plan/question tools; problem + conclude and the practice
 	// side-tool registry. buildAgent stays honored (the test seam is
 	// uniform across kinds).
+	const sourceMessage = () => stores.chatStore.getChat(chatId)?.messages.findLast(message => message.role === "user")?.id;
 	const constructed: TeachingAgent = buildAgent
 		? buildAgent({ ...agentOpts, teaching })
 		: record.kind === "practice" || record.kind === "tutor"
@@ -921,7 +928,11 @@ export async function handleChatInput(
 						},
 						...(graphToolsEnabled(effective) ? { graph: { chatStore: stores.chatStore, graphStore: stores.graphStore } } : {}),
 						...(libraryFolder ? { library: { folder: expandFolder(libraryFolder), search: searchProvider } } : {}),
-						...(record.kind === "tutor" ? { learning: { read: readLearningView, change: (change: LearningChange) => changeLearning(change, "tutor", stores.chatStore.getChat(chatId)?.messages.findLast((message) => message.role === "user")?.id) } } : {}),
+						...(record.kind === "tutor" ? { learning: {
+							read: readLearningView,
+							change: (change: LearningChange) => changeLearning(change, "tutor", sourceMessage()),
+							saveCard: cards ? (question: string, answer: string) => cards.add(question, answer, sourceMessage()) : undefined,
+						} } : {}),
 					},
 					agentOpts,
 				)

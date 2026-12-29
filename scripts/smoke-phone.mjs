@@ -45,6 +45,7 @@ if (args.has("--build")) {
 	execFileSync("npm", ["run", "phone:build"], { cwd: root, stdio: "inherit", env: { ...process.env, PHONE_BASE: phoneBase } });
 }
 assert.ok(fs.existsSync(standalone), "Missing .next/standalone/server.js: run `npm run build` or pass --build");
+execFileSync(process.execPath, ["scripts/build-server.mjs"], { cwd: root, stdio: "inherit" });
 assert.ok(fs.existsSync(path.join(phoneDist, "index.html")), `Missing phone/dist: run \`PHONE_BASE=${phoneBase} npm run phone:build\` or pass --build`);
 assert.ok(fs.readFileSync(path.join(phoneDist, "index.html"), "utf8").includes(`${phoneBase}assets/`), `phone/dist was not built for ${phoneBase}: run \`PHONE_BASE=${phoneBase} npm run phone:build\` or pass --build`);
 
@@ -139,6 +140,7 @@ const startModel = async () => {
 		if (last?.role === "tool") {
 			const call = [...messages].reverse().find((message) => message.role === "assistant" && message.tool_calls?.length)?.tool_calls.at(-1).function.name;
 			if (call === "probe") return { words: ["Quiz answer received."] };
+			if (call === "card_save") return { words: ["CARDSAVED"] };
 			if (call === "queue_change") return { words: ["QUEUED. Read [the MuSig2 paper](https://eprint.iacr.org/2020/1261) first."] };
 			if (call === "research") return { words: ["INTERMEDIATE: the brief is still arriving."] };
 		}
@@ -149,6 +151,7 @@ const startModel = async () => {
 		if (last?.role === "user" && prompt.includes("QUIZME")) return { calls: [{ name: "send_to_user", arguments: JSON.stringify({ message: "EXPLAINFIRST ripe fruit changes color." }) }, { name: "probe", arguments: quizArguments }] };
 		if (last?.role === "user" && prompt.includes("QUEUEME")) return { calls: [{ name: "queue_change", arguments: JSON.stringify({ action: "add", kind: "topic", title: "Key cancellation attacks", reason: "Explains the MuSig2 coefficients" }) }] };
 		if (last?.role === "user" && prompt.includes("RESEARCHME")) return { calls: [{ name: "research", arguments: researchArguments }] };
+		if (last?.role === "user" && prompt.includes("CARDME")) return { calls: [{ name: "card_save", arguments: JSON.stringify({ question: "What does a barometer measure?", answer: "Atmospheric pressure." }) }] };
 		const slow = prompt.includes("SLOWREPLY");
 		return { slow, words: slow ? ["Slow ", "reply ", "begins "] : ["Alpha ", "bravo ", "charlie ", "delta ", "echo."] };
 	};
@@ -763,15 +766,6 @@ try {
 		const desktop = await browser.newPage();
 		await desktop.setViewport({ width: 1280, height: 800 });
 		await desktop.setExtraHTTPHeaders({ "x-learnharness-desktop": secret });
-		// The standalone server has no static files until packaging copies them in.
-		await desktop.setRequestInterception(true);
-		desktop.on("request", (request) => {
-			const { pathname } = new URL(request.url());
-			const file = path.join(root, ".next", decodeURIComponent(pathname.replace(/^\/_next\//, "")));
-			if (!pathname.startsWith("/_next/static/") || !fs.existsSync(file)) return void request.continue();
-			const type = { ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2" }[path.extname(file)] ?? "application/octet-stream";
-			void request.respond({ status: 200, contentType: type, body: fs.readFileSync(file) });
-		});
 		await desktop.goto(`${nextOrigin}/chat/${tutorChatId ?? (await api("GET", "/api/chats")).json.chats.find((chat) => chat.kind === "tutor").id}`, { waitUntil: "domcontentloaded" });
 		await desktop.waitForSelector('[data-testid="learning-chip"]', { visible: true });
 		await delay(1500);
@@ -794,6 +788,40 @@ try {
 		await desktop.close();
 		await page.bringToFront();
 		pass("11d learning: Tutor saves, phone reorders and finishes, references open, computer shows the same lists");
+		const cards = async () => (await api("GET", "/api/learning/cards")).json;
+		assert.equal((await cards()).enabled, false);
+		assert.equal((await api("PUT", "/api/plugins/flashcards", { enabled: true })).status, 200);
+		await waitFor("Flashcards enabled", async () => (await cards()).enabled);
+		await send("CARDME please");
+		await waitText("CARDSAVED");
+		await waitFor("card turn finished", async () => (await tutorRecord()).turnInFlight === false);
+		const initial = await cards();
+		assert.equal(initial.ready, 1, JSON.stringify(initial));
+		assert.ok(initial.cards[0].messageId);
+		const requests = modelServer.requests.length;
+		const press = async label => {
+			const selector = `[data-testid="learning-panel"] button::-p-text(${label})`;
+			await page.waitForSelector(selector, { visible: true, timeout: 10000 });
+			await page.tap(selector);
+		};
+		await page.tap("header button::-p-text(Learning)");
+		await press("Cards");
+		await press("Practice");
+		await press("Show answer");
+		await waitText("Atmospheric pressure.");
+		await press("Next");
+		await waitText("Practice complete.");
+		assert.deepEqual(await cards(), initial);
+		await press("Back to cards");
+		await press("Review");
+		await press("Show answer");
+		await waitText("Atmospheric pressure.");
+		await saveShot(page, "cards-review");
+		await press("Good");
+		await waitFor("rating saved", async () => (await cards()).ready === 0);
+		assert.equal(modelServer.requests.length, requests);
+		await page.tap('[data-testid="learning-panel"] [aria-label="Close"]');
+		pass("11e cards: Tutor saves, practice preserves progress, scheduled rating syncs without model calls");
 	}
 
 	// Scenario 11b: phone layout at two screen sizes.

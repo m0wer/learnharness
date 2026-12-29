@@ -9,6 +9,7 @@ import { useOptionalInteractionLayers } from "./interaction-layers";
 import { useServerEvent, useServerResync } from "./server-events";
 import { jumpToSessionTarget, type SessionScrollContext } from "./session-navigation";
 import { OverlayScrollArea } from "./overlay-scroll";
+import { TutorCards } from "./tutor-cards";
 import { Button } from "./ui/button";
 import { Hint } from "./ui/hint";
 import { Input } from "./ui/input";
@@ -19,7 +20,7 @@ export const toggleLearning = () => { window.dispatchEvent(new Event(TOGGLE)); }
 
 export function LearningButton({ shown, disabled, onOpen }: { shown: boolean; disabled: boolean; onOpen: (opener: HTMLButtonElement) => void }) {
 	return (
-		<Hint label="Open learning queue and references" side="bottom">
+		<Hint label="Open learning queue, cards and references" side="bottom">
 			<button type="button" data-testid="learning-chip" aria-expanded={shown} disabled={disabled} onClick={(event) => onOpen(event.currentTarget)}
 				className={cn("lh-no-drag flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium uppercase tracking-wide transition-colors disabled:cursor-default",
 					shown ? "border-border bg-accent text-foreground" : "border-border/80 text-muted-foreground hover:border-border hover:text-foreground")}>
@@ -53,7 +54,7 @@ function jumpToMessage(messageId: string, context: SessionScrollContext | null, 
 
 /** The phone has no room for a side panel, so its top bar opens the same
  *  lists over the whole conversation. */
-export function LearningScreen({ scrollContextRef }: { scrollContextRef: ScrollContextRef }) {
+export function LearningScreen({ scrollContextRef, onAsk }: LearningProps) {
 	const layers = useOptionalInteractionLayers();
 	const [open, setOpen] = useState(false);
 	const screen = useRef<HTMLDivElement>(null);
@@ -73,18 +74,19 @@ export function LearningScreen({ scrollContextRef }: { scrollContextRef: ScrollC
 				event.stopPropagation();
 				close();
 			}}>
-			<LearningPanel scrollContextRef={scrollContextRef} onClose={close} />
+			<LearningPanel scrollContextRef={scrollContextRef} onAsk={onAsk} onClose={close} />
 		</div>
 	);
 }
 
 /** Fills its container: a right panel tab on the computer, or the phone screen
  *  (which passes onClose because it has no tab strip). */
-export function LearningPanel({ scrollContextRef, onClose }: { scrollContextRef: ScrollContextRef; onClose?: () => void }) {
+type LearningProps = { scrollContextRef: ScrollContextRef; onAsk: (question: string, answer: string) => void };
+export function LearningPanel({ scrollContextRef, onClose, onAsk }: LearningProps & { onClose?: () => void }) {
 	const onJump: Jump = (messageId) => jumpToMessage(messageId, scrollContextRef.current, onClose);
 	const [view, setView] = useState<LearningView | null>(null);
 	const [error, setError] = useState("");
-	const [tab, setTab] = useState<"queue" | "references">("queue");
+	const [tab, setTab] = useState<"Queue" | "Cards" | "References">("Queue");
 	const latest = useRef(0);
 
 	const request = useCallback(async (change?: LearningChange): Promise<boolean> => {
@@ -110,18 +112,19 @@ export function LearningPanel({ scrollContextRef, onClose }: { scrollContextRef:
 
 	return (
 		<section aria-label="Learning" data-testid="learning-panel" className="flex min-h-0 flex-1 flex-col font-ui text-sm">
-			<div className="flex shrink-0 items-center gap-1 border-b border-border px-3 py-1">
-				{(["queue", "references"] as const).map((name) => (
+			<div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1">
+				{(["Queue", "Cards", "References"] as const).map((name) => (
 					<Button key={name} data-overview-control="" variant={tab === name ? "secondary" : "ghost"} size="sm" className={ACTION} aria-pressed={tab === name} onClick={() => setTab(name)}>
-						{name === "queue" ? "Queue" : "References"}
+						{name}
 					</Button>
 				))}
 				{onClose && <Button variant="ghost" size="icon" className={cn(ICON, "ml-auto")} aria-label="Close" onClick={onClose}><XIcon /></Button>}
 			</div>
-			{error && <p role="alert" className="border-b border-border px-4 py-2 text-destructive">{error}</p>}
-			<OverlayScrollArea className="relative overscroll-contain px-3 pb-[calc(env(safe-area-inset-bottom,0px)+1.5rem)] pt-3">
-				{!view ? !error && <p className="text-muted-foreground">Loading...</p>
-					: tab === "queue" ? <Queue items={view.items} change={request} onJump={onJump} />
+			{error && tab !== "Cards" && <p role="alert" className="border-b border-border px-4 py-2 text-destructive">{error}</p>}
+			<OverlayScrollArea key={tab} className="relative overscroll-contain px-3 pb-[calc(env(safe-area-inset-bottom,0px)+1.5rem)] pt-3">
+				{tab === "Cards" ? <TutorCards onJump={onJump} onAsk={(question, answer) => { onClose?.(); onAsk(question, answer); }} />
+					: !view ? !error && <p className="text-muted-foreground">Loading...</p>
+					: tab === "Queue" ? <Queue items={view.items} change={request} onJump={onJump} />
 					: <References references={view.references} change={request} onJump={onJump} />}
 			</OverlayScrollArea>
 		</section>

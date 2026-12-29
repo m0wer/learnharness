@@ -5,6 +5,7 @@ import { serverExecute } from "../tool-execute.ts";
 
 /** The Tutor's access to the learning record. It can add and edit, never delete. */
 export interface LearningContext {
+	saveCard?: (question: string, answer: string) => Promise<unknown>;
 	read: () => LearningView;
 	change: (change: LearningChange) => { entry: LearningItem | LearningReference; existed?: true };
 }
@@ -38,12 +39,25 @@ const saveInput = Type.Object({
 	used: Type.Optional(Type.Boolean({ description: "True only when the learner said they read, watched or worked through it." })),
 });
 
-export function learningTools({ read, change }: LearningContext): Record<string, AgentTool<any>> {
+const cardInput = Type.Object({
+	question: Type.String({ minLength: 1, maxLength: 2000 }),
+	answer: Type.String({ minLength: 1, maxLength: 8000 }),
+});
+
+export function learningTools({ read, change, saveCard }: LearningContext): Record<string, AgentTool<any>> {
 	const apply = (body: Record<string, unknown>) => {
 		const { entry, existed } = change(parseLearningChange(body));
 		return { ...(existed ? { already_listed: true } : { saved: true }), entry: brief(entry) };
 	};
 	return {
+		...(saveCard ? { card_save: {
+			name: "card_save",
+			label: "Save review card",
+			description: "Automatically save a few high-value recall cards as you teach, without asking for confirmation. Call before ending the lesson reply. Also save explicit requests. Respect requests not to make cards. One precise, self-contained question and a short, verified answer per call. Prefer concepts, distinctions and intuition. Skip trivia, duplicates, wishlist items, unresolved questions and ideas not yet explained. Do not copy private details. Reuse the exact question on retry.",
+			parameters: cardInput,
+			executionMode: "sequential" as const,
+			execute: serverExecute("card_save", cardInput, ({ question, answer }) => saveCard(question, answer)),
+		} } : {}),
 		queue_list: {
 			name: "queue_list",
 			label: "queue_list",

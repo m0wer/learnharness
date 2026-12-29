@@ -29,7 +29,7 @@ beforeEach(async () => {
 	host = document.createElement("div");
 	document.body.append(host);
 	root = createRoot(host);
-	await act(async () => root.render(<ServerEventsProvider><LearningPanel scrollContextRef={{ current: null }} /></ServerEventsProvider>));
+	await act(async () => root.render(<ServerEventsProvider><LearningPanel scrollContextRef={{ current: null }} onAsk={() => {}} /></ServerEventsProvider>));
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 const button = (name: string) => [...host.querySelectorAll("button")].find((element) => (element.getAttribute("aria-label") ?? element.textContent) === name)!;

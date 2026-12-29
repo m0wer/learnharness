@@ -734,6 +734,11 @@ export function Chat({
 	const recordComposerText = useCallback((v: string) => {
 		textRef.current = v; composerEditRevision.current++;
 	}, []);
+	const askAboutCard = useCallback((question: string, answer: string) => {
+		const draft = textRef.current;
+		applyText(`${draft}${draft ? "\n\n" : ""}Can you explain this review card with an example?\n\nQuestion: ${question}\nAnswer: ${answer}`);
+		requestAnimationFrame(() => composerInputRef.current?.focus());
+	}, [applyText]);
 	// Saved slot completeness is live, but the session's selected route
 	// comes from its own ordinary model control, never today's Strong pin.
 	const { catalog, configured, zeroKeys } = useModelSetup(initialConfigured);
@@ -2314,7 +2319,7 @@ export function Chat({
 
 				<SessionFind scopeRef={sessionFindScopeRef} scrollContextRef={scrollContextRef} />
 				<div ref={sessionFindScopeRef} data-page-main-body="" className="lh-chat-session-layout relative flex min-h-0 flex-1">
-				{kind === "tutor" && <LearningScreen scrollContextRef={scrollContextRef} />}
+				{kind === "tutor" && <LearningScreen scrollContextRef={scrollContextRef} onAsk={askAboutCard} />}
 				<Conversation className="h-full min-w-0 flex-1" initial="instant" contextRef={scrollContextRef}>
 					<SessionMessageNavigation />
 					<TranscriptElementReporter onElement={setTranscriptElement} />
@@ -2538,7 +2543,7 @@ export function Chat({
 			{structurePanel.root && createPortal(<SessionStructureTab visible={structurePanel.shown} messages={messages} sideEntries={sideEntries}
 				phaseTimeline={phases} overviewId={overviewId} plan={planTree} filters={structureFilters}
 				onFilters={setStructureFilters} onJump={followStructure} />, structurePanel.root)}
-			{learningPanel.root && createPortal(<LearningPanel scrollContextRef={scrollContextRef} />, learningPanel.root)}
+			{learningPanel.root && createPortal(<LearningPanel scrollContextRef={scrollContextRef} onAsk={askAboutCard} />, learningPanel.root)}
 		</div>
 		</CitationActionsContext.Provider>
 		</SavedDispatchReturnsContext.Provider>

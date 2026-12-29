@@ -174,6 +174,7 @@ Extraction is the construction writer, not the only mutation: source/session/nod
 | --- | --- |
 | Conversations, plans, usage, image snapshots, side questions | `chats/*.json` |
 | Tutor learning queue and references | `learning.json` |
+| Tutor cards and FSRS review history | `core-plugin-data/flashcards/data/flashcards.json` |
 | Worker computation and delivery obligations | `jobs/*.json` |
 | Propositions, chains, checkpoints, coverage | `graph/{nodes,chains,sessions,coverage}.jsonl` |
 | Sources, organization, positions, render preferences | JSON maps under `graph/` |
@@ -187,6 +188,8 @@ Extraction is the construction writer, not the only mutation: source/session/nod
 Adapters use synchronous filesystem operations. JSONL reads skip corrupt/invalid lines; graph derivation merges repeated assertions. Some replacements use temp-file rename, but ordinary whole-file writes are not database transactions. Same-event-loop serialization is not cross-process locking or crash atomicity. Use **one server owner per data/auth profile**.
 
 Chats and graph-family files have separate version guards; absent stamps read as v1, and newer versions are refused. Chat reads also refuse non-object JSON and malformed side-thread or side-message collections without rewriting the file. The sidebar skips refused chats and summaries with a non-string update timestamp without hiding healthy sessions. Positions are rebuildable and unstamped. Settings have their own version/sanitization policy. Format counters are not app versions. Golden fixtures exercise compatibility. Graph-store initialization removes retired ledgers, so importing stores is not a universally read-only inspection method.
+
+The Cards tab uses the optional core Flashcards plugin through `/api/learning/cards`. Only `card_save` on a Tutor turn creates a Tutor cue. The plugin tags the cue at creation, not the deck or the whole proposition. Neither a matching deck name nor another cue on the same proposition grants phone access. Review tickets and rating retries are scoped separately from general Flashcards review. Practice uses an in-memory snapshot without rating anything. Upgrading does not enable the plugin, backfill cards, or change existing schedules.
 
 [`learning.ts`](../src/core/learning.ts) owns the Tutor's queue and references. On the computer they open as a right panel tab like Session structure, and on the phone they fill the screen. Entries carry a revision and an edit against an older one is refused with 409. References are derived from the Tutor transcript after each reply. The fold is idempotent, and removed references keep their keys so an old message cannot restore them. Reading the list for the first time collects references from the existing conversation; an install without a Tutor chat gets no file. A newer or damaged `learning.json` is reported and never overwritten.
 
